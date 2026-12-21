@@ -1,0 +1,6 @@
+{
+  "name": "Jayraj Notebook",
+  "description": "An installable, offline-ready lined A4 notebook with automatic local saving.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

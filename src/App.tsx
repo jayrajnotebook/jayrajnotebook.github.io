@@ -1,0 +1,1221 @@
+import {onAuthStateChanged, signInWithPopup, signOut, type User} from 'firebase/auth';
+import {
+  ChevronLeft,
+  ChevronRight,
+  List,
+  Plus,
+  Search,
+  X,
+} from 'lucide-react';
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {A4LinedPage} from './components/A4LinedPage';
+import {AccountMenu} from './components/AccountMenu';
+import {PageIndexDrawer} from './components/PageIndexDrawer';
+import {PracticeTimerBar} from './components/PracticeTimerBar';
+import {PWAInstallButton} from './components/PWAInstallButton';
+import {SearchModal} from './components/SearchModal';
+import {SessionHistoryModal} from './components/SessionHistoryModal';
+import {
+  deletePageById,
+  loadAllPages,
+  loadMeta,
+  requestPersistentStorage,
+  saveMeta,
+  savePages,
+} from './db/notebookDb';
+import {
+  auth,
+  googleProvider,
+  isOfflineLikeError,
+  testConnection,
+} from './firebase/config';
+import {
+  createConflictCopy,
+  hasPageContentDifference,
+  normalizeLocalPage,
+  permanentlyDeleteCloudPage,
+  pushDirtyPagesToCloud,
+  subscribeToCloudPages,
+} from './firebase/syncService';
+import {useOnlineStatus} from './hooks/useOnlineStatus';
+import {usePracticeTimer} from './hooks/usePracticeTimer';
+import {
+  A4_WIDTH_PX,
+  type CloudSyncState,
+  type NotebookPage,
+  type SaveState,
+} from './types/notebook';
+import {getDayNameFromDateString} from './utils/dateFormat';
+import {
+  cascadePageOverflow,
+  createBlankPage,
+  isPageCompletelyBlank,
+} from './utils/pagination';
+
+const LAST_PAGE_META_KEY = 'lastActivePageId';
+const LOCAL_SAVE_DEBOUNCE_MS = 240;
+const CLOUD_SYNC_DEBOUNCE_MS = 3500; // Wait 3.5 seconds after typing stops before syncing online
+
+export default function App() {
+  const isOnline = useOnlineStatus();
+
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [localLoaded, setLocalLoaded] = useState(false);
+
+  const [pages, setPages] = useState<NotebookPage[]>([]);
+  const [activePageId, setActivePageId] = useState<string>('');
+  const [saveState, setSaveState] = useState<SaveState>('loading');
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>('signed-out');
+  const [notice, setNotice] = useState<{
+    message: string;
+    tone: 'info' | 'error';
+    jumpToPageId?: string;
+  } | null>(null);
+
+  const [isIndexOpen, setIsIndexOpen] = useState(false);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [jumpInput, setJumpInput] = useState('1');
+  const [turnDirection, setTurnDirection] = useState<'next' | 'prev' | null>(null);
+  const [pendingCaretOffset, setPendingCaretOffset] = useState<number | null>(null);
+
+  const timer = usePracticeTimer({user, authReady, isOnline});
+
+  const [pageScale, setPageScale] = useState<number>(1);
+  const deskRef = useRef<HTMLDivElement | null>(null);
+
+  const pagesRef = useRef<NotebookPage[]>([]);
+  pagesRef.current = pages;
+
+  const dirtyLocalRef = useRef<Map<string, NotebookPage>>(new Map());
+  const localSaveTimerRef = useRef<number | null>(null);
+  const cloudSyncTimerRef = useRef<number | null>(null);
+  const cloudSyncInFlightRef = useRef(false);
+  const initialCloudSyncDoneRef = useRef(false);
+  const knownRemoteVersionsRef = useRef<Map<string, number>>(new Map());
+
+  const userRef = useRef<User | null>(null);
+  userRef.current = user;
+  const onlineRef = useRef<boolean>(isOnline);
+  onlineRef.current = isOnline;
+
+  // Derived active & trashed views
+  const activePages = useMemo(
+    () =>
+      pages
+        .filter((p) => !p.deletedAt)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.createdAt - b.createdAt),
+    [pages]
+  );
+
+  const trashedPages = useMemo(
+    () =>
+      pages
+        .filter((p) => Boolean(p.deletedAt))
+        .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)),
+    [pages]
+  );
+
+  // Compute exact visual scale for fixed A4 sheet across Windows & Android viewports
+  useEffect(() => {
+    const desk = deskRef.current;
+    if (!desk) return;
+
+    const updateScale = () => {
+      const width = desk.clientWidth;
+      const horizontalPad = width < 640 ? 24 : width < 1024 ? 48 : 136;
+      const available = Math.max(240, width - horizontalPad);
+      const nextScale = Math.min(1, available / A4_WIDTH_PX);
+      setPageScale(Number(nextScale.toFixed(4)));
+    };
+
+    updateScale();
+    const ro = new ResizeObserver(updateScale);
+    ro.observe(desk);
+    return () => ro.disconnect();
+  }, []);
+
+  // Firebase Auth listener + startup Firestore connection check
+  useEffect(() => {
+    void testConnection();
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
+        initialCloudSyncDoneRef.current = false;
+        knownRemoteVersionsRef.current.clear();
+        setCloudSyncState('signed-out');
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // Helper to update pages state + ref synchronously
+  const commitPages = useCallback((nextList: NotebookPage[]) => {
+    pagesRef.current = nextList;
+    setPages(nextList);
+  }, []);
+
+  // Flush local IndexedDB writes immediately
+  const flushLocalSaves = useCallback(async () => {
+    if (localSaveTimerRef.current !== null) {
+      window.clearTimeout(localSaveTimerRef.current);
+      localSaveTimerRef.current = null;
+    }
+    if (dirtyLocalRef.current.size === 0) return;
+
+    const batch = Array.from(dirtyLocalRef.current.values());
+    dirtyLocalRef.current.clear();
+
+    try {
+      setSaveState('saving');
+      await savePages(batch);
+      setSaveState('saved');
+    } catch (err) {
+      for (const page of batch) {
+        if (!dirtyLocalRef.current.has(page.id)) {
+          dirtyLocalRef.current.set(page.id, page);
+        }
+      }
+      setSaveState('error');
+      setNotice({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? `Could not save on this device: ${err.message}`
+            : 'Could not save on this device.',
+      });
+    }
+  }, []);
+
+  // Upload dirty pages to Firestore (called after typing pauses for 3.5s or reconnect)
+  const flushCloudSync = useCallback(async () => {
+    if (cloudSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = null;
+    }
+
+    const currentUser = userRef.current;
+    if (!currentUser) {
+      setCloudSyncState('signed-out');
+      return;
+    }
+
+    const dirtyPages = pagesRef.current.filter((p) => p.syncDirty);
+    if (dirtyPages.length === 0) {
+      setCloudSyncState('synced');
+      return;
+    }
+
+    if (!onlineRef.current || !initialCloudSyncDoneRef.current) {
+      setCloudSyncState('unsynced');
+      return;
+    }
+
+    if (cloudSyncInFlightRef.current) return;
+    cloudSyncInFlightRef.current = true;
+    setCloudSyncState('syncing');
+
+    try {
+      const result = await pushDirtyPagesToCloud(
+        currentUser.uid,
+        dirtyPages,
+        knownRemoteVersionsRef.current
+      );
+
+      // Reconcile uploaded results carefully without clobbering newer edits made during upload
+      const updatedMap = new Map(pagesRef.current.map((p) => [p.id, p]));
+      const toPersistLocally: NotebookPage[] = [];
+
+      for (const synced of result.syncedPages) {
+        const latest = updatedMap.get(synced.id);
+        if (!latest || latest.updatedAt <= synced.updatedAt) {
+          updatedMap.set(synced.id, synced);
+          toPersistLocally.push(synced);
+        } else {
+          const merged = {
+            ...latest,
+            ownerId: synced.ownerId,
+            lastSyncedVersion: synced.version,
+          };
+          updatedMap.set(synced.id, merged);
+          toPersistLocally.push(merged);
+        }
+      }
+
+      for (const remote of result.remoteReplacements) {
+        updatedMap.set(remote.id, remote);
+        toPersistLocally.push(remote);
+      }
+
+      for (const copy of result.conflictCopies) {
+        updatedMap.set(copy.id, copy);
+        toPersistLocally.push(copy);
+      }
+
+      const nextList = Array.from(updatedMap.values()).sort(
+        (a, b) => (a.order ?? 0) - (b.order ?? 0) || a.createdAt - b.createdAt
+      );
+      commitPages(nextList);
+
+      if (toPersistLocally.length > 0) {
+        await savePages(toPersistLocally);
+      }
+
+      if (result.conflictCopies.length > 0) {
+        setNotice({
+          tone: 'info',
+          message: 'Two devices edited the same page. Both versions are kept.',
+          jumpToPageId: result.conflictCopies[0].id,
+        });
+      }
+
+      const stillDirty = nextList.some((p) => p.syncDirty);
+      setCloudSyncState(stillDirty ? 'unsynced' : 'synced');
+    } catch (error) {
+      setCloudSyncState('unsynced');
+      if (!isOfflineLikeError(error)) {
+        setNotice({
+          tone: 'error',
+          message: 'Could not sync online yet. Your pages remain saved on this device.',
+        });
+      }
+    } finally {
+      cloudSyncInFlightRef.current = false;
+    }
+  }, [commitPages]);
+
+  const scheduleCloudSync = useCallback(
+    (delayMs = CLOUD_SYNC_DEBOUNCE_MS) => {
+      if (!userRef.current) return;
+      setCloudSyncState('unsynced');
+      if (cloudSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudSyncTimerRef.current);
+      }
+      cloudSyncTimerRef.current = window.setTimeout(() => {
+        void flushCloudSync();
+      }, delayMs);
+    },
+    [flushCloudSync]
+  );
+
+  const scheduleLocalSave = useCallback(
+    (changed: NotebookPage[], triggerCloud = true) => {
+      for (const page of changed) {
+        dirtyLocalRef.current.set(page.id, page);
+      }
+      setSaveState('saving');
+      if (localSaveTimerRef.current !== null) {
+        window.clearTimeout(localSaveTimerRef.current);
+      }
+      localSaveTimerRef.current = window.setTimeout(() => {
+        void flushLocalSaves();
+      }, LOCAL_SAVE_DEBOUNCE_MS);
+
+      if (triggerCloud && userRef.current) {
+        scheduleCloudSync(CLOUD_SYNC_DEBOUNCE_MS);
+      }
+    },
+    [flushLocalSaves, scheduleCloudSync]
+  );
+
+  // Initial load from IndexedDB (preserves all existing Step 1 pages)
+  useEffect(() => {
+    let cancelled = false;
+
+    async function init() {
+      try {
+        void requestPersistentStorage();
+        const [loadedRaw, lastActiveId] = await Promise.all([
+          loadAllPages(),
+          loadMeta(LAST_PAGE_META_KEY),
+        ]);
+
+        if (cancelled) return;
+
+        const loaded = loadedRaw.map(normalizeLocalPage);
+
+        if (loaded.length === 0) {
+          const firstPage = createBlankPage(0);
+          await savePages([firstPage]);
+          await saveMeta(LAST_PAGE_META_KEY, firstPage.id);
+          if (cancelled) return;
+          commitPages([firstPage]);
+          setActivePageId(firstPage.id);
+          setSaveState('saved');
+        } else {
+          commitPages(loaded);
+          const firstActive = loaded.find((p) => !p.deletedAt);
+          const found = loaded.find((p) => p.id === lastActiveId && !p.deletedAt);
+          setActivePageId(found?.id ?? firstActive?.id ?? loaded[0].id);
+          setSaveState('saved');
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const fallback = createBlankPage(0);
+        commitPages([fallback]);
+        setActivePageId(fallback.id);
+        setSaveState('error');
+        setNotice({
+          tone: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Device storage is unavailable right now.',
+        });
+      } finally {
+        if (!cancelled) {
+          setLocalLoaded(true);
+        }
+      }
+    }
+
+    void init();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [commitPages]);
+
+  // Live Firestore sync listener gated strictly on auth readiness + signed-in user + local DB ready
+  useEffect(() => {
+    if (!authReady || !user || !localLoaded) return;
+
+    const uid = user.uid;
+    initialCloudSyncDoneRef.current = false;
+    setCloudSyncState(isOnline ? 'syncing' : 'unsynced');
+
+    const unsubscribe = subscribeToCloudPages(
+      uid,
+      (remotePages) => {
+        const wasFirstSync = !initialCloudSyncDoneRef.current;
+        initialCloudSyncDoneRef.current = true;
+
+        // Track remote versions for conflict detection and safe update vs create calls
+        const nextKnownVersions = new Map<string, number>();
+        for (const r of remotePages) {
+          nextKnownVersions.set(r.id, r.version ?? 1);
+        }
+        knownRemoteVersionsRef.current = nextKnownVersions;
+
+        const localList = pagesRef.current;
+        const localById = new Map(localList.map((p) => [p.id, p]));
+        const remoteById = new Map(remotePages.map((r) => [r.id, r]));
+
+        const mergedMap = new Map<string, NotebookPage>();
+        const toSaveLocal: NotebookPage[] = [];
+        const toDeleteLocalIds: string[] = [];
+        let createdConflictId: string | null = null;
+
+        // 1. Merge all remote pages
+        for (const remote of remotePages) {
+          const local = localById.get(remote.id);
+          if (!local) {
+            mergedMap.set(remote.id, remote);
+            toSaveLocal.push(remote);
+          } else if (!local.syncDirty) {
+            if (
+              hasPageContentDifference(local, remote) ||
+              (remote.version ?? 1) !== (local.lastSyncedVersion ?? 0) ||
+              remote.order !== local.order
+            ) {
+              mergedMap.set(remote.id, remote);
+              toSaveLocal.push(remote);
+            } else {
+              mergedMap.set(remote.id, local);
+            }
+          } else {
+            // Local page has unsynced edits! Check for simultaneous multi-device edit.
+            const remoteVer = remote.version ?? 1;
+            const localBaseVer = local.lastSyncedVersion ?? 0;
+            if (remoteVer > localBaseVer && hasPageContentDifference(local, remote)) {
+              const copy = createConflictCopy(local);
+              mergedMap.set(remote.id, remote);
+              mergedMap.set(copy.id, copy);
+              toSaveLocal.push(remote, copy);
+              createdConflictId = copy.id;
+            } else {
+              mergedMap.set(local.id, local);
+            }
+          }
+        }
+
+        // 2. Keep local-only pages (Step 1 pages or offline pages not yet uploaded)
+        const hasRemoteActive = remotePages.some((r) => !r.deletedAt);
+        const onlyEmptyStarterLocal =
+          wasFirstSync &&
+          hasRemoteActive &&
+          localList.length === 1 &&
+          isPageCompletelyBlank(localList[0]) &&
+          !localList[0].deletedAt;
+
+        for (const local of localList) {
+          if (remoteById.has(local.id)) continue;
+          if (onlyEmptyStarterLocal) {
+            toDeleteLocalIds.push(local.id);
+            continue;
+          }
+          // Existing local page (e.g., from Step 1) — preserve and mark for upload
+          const prepared: NotebookPage = local.syncDirty
+            ? local
+            : {...local, syncDirty: true};
+          mergedMap.set(prepared.id, prepared);
+          if (!local.syncDirty) toSaveLocal.push(prepared);
+        }
+
+        const mergedList = Array.from(mergedMap.values()).sort(
+          (a, b) => (a.order ?? 0) - (b.order ?? 0) || a.createdAt - b.createdAt
+        );
+
+        commitPages(mergedList);
+
+        // Keep active page valid after sync merge
+        const mergedActive = mergedList.filter((p) => !p.deletedAt);
+        if (
+          mergedActive.length > 0 &&
+          !mergedActive.some((p) => p.id === activePageId)
+        ) {
+          setActivePageId(mergedActive[0].id);
+        }
+
+        if (toSaveLocal.length > 0) {
+          void savePages(toSaveLocal).catch(() => {});
+        }
+        for (const id of toDeleteLocalIds) {
+          void deletePageById(id).catch(() => {});
+        }
+
+        if (createdConflictId) {
+          setNotice({
+            tone: 'info',
+            message: 'Two devices edited the same page. Both versions are kept.',
+            jumpToPageId: createdConflictId,
+          });
+        }
+
+        const hasDirty = mergedList.some((p) => p.syncDirty);
+        if (hasDirty) {
+          setCloudSyncState('unsynced');
+          if (onlineRef.current && (wasFirstSync || createdConflictId)) {
+            scheduleCloudSync(1000);
+          }
+        } else {
+          setCloudSyncState('synced');
+        }
+      },
+      (error) => {
+        setCloudSyncState('unsynced');
+        if (!isOfflineLikeError(error)) {
+          setNotice({
+            tone: 'error',
+            message: 'Cloud sync paused. Your pages are still saved on this device.',
+          });
+        }
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+    // Intentionally omit activePageId/isOnline to avoid tearing down listener on page turn
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, user?.uid, localLoaded, commitPages, scheduleCloudSync]);
+
+  // Auto-sync when connectivity returns
+  useEffect(() => {
+    if (isOnline && user && initialCloudSyncDoneRef.current) {
+      if (pagesRef.current.some((p) => p.syncDirty)) {
+        void flushCloudSync();
+      }
+    } else if (!isOnline && user) {
+      setCloudSyncState('unsynced');
+    }
+  }, [isOnline, user, flushCloudSync]);
+
+  // Flush local saves when leaving the tab or closing window
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushLocalSaves();
+        if (userRef.current && onlineRef.current) {
+          void flushCloudSync();
+        }
+      }
+    };
+    const handleBeforeUnload = () => {
+      void flushLocalSaves();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [flushLocalSaves, flushCloudSync]);
+
+  const activeIndex = useMemo(() => {
+    const idx = activePages.findIndex((p) => p.id === activePageId);
+    return idx >= 0 ? idx : 0;
+  }, [activePages, activePageId]);
+
+  const activePage = activePages[activeIndex] ?? null;
+
+  // Keep page jump input synced with current page number
+  useEffect(() => {
+    setJumpInput(String(activeIndex + 1));
+  }, [activeIndex]);
+
+  // Remember last active page in IndexedDB
+  useEffect(() => {
+    if (!activePageId || saveState === 'loading') return;
+    void saveMeta(LAST_PAGE_META_KEY, activePageId).catch(() => {});
+  }, [activePageId, saveState]);
+
+  const navigateToPageIndex = useCallback(
+    (nextIdx: number, direction?: 'next' | 'prev') => {
+      if (activePages.length === 0) return;
+      const clamped = Math.max(0, Math.min(activePages.length - 1, nextIdx));
+      const target = activePages[clamped];
+      if (!target || target.id === activePageId) return;
+
+      void flushLocalSaves();
+      setTurnDirection(direction ?? (clamped > activeIndex ? 'next' : 'prev'));
+      setActivePageId(target.id);
+      deskRef.current?.scrollTo({top: 0, behavior: 'auto'});
+    },
+    [activeIndex, activePageId, activePages, flushLocalSaves]
+  );
+
+  const navigateToPageId = useCallback(
+    (pageId: string) => {
+      const idx = activePages.findIndex((p) => p.id === pageId);
+      if (idx >= 0) {
+        navigateToPageIndex(idx);
+      }
+    },
+    [activePages, navigateToPageIndex]
+  );
+
+  const handleAddPage = useCallback(() => {
+    const currentAll = pagesRef.current;
+    const currentActive = currentAll.filter((p) => !p.deletedAt);
+    const newPage = createBlankPage(currentActive.length);
+    const updated = [...currentAll, newPage];
+    commitPages(updated);
+    setTurnDirection('next');
+    setActivePageId(newPage.id);
+    setPendingCaretOffset(0);
+    scheduleLocalSave([newPage], true);
+    void flushLocalSaves();
+    deskRef.current?.scrollTo({top: 0, behavior: 'auto'});
+  }, [commitPages, flushLocalSaves, scheduleLocalSave]);
+
+  // Soft delete: move page to Trash so it can be restored
+  const handleTrashPage = useCallback(
+    (pageId: string) => {
+      const currentAll = pagesRef.current;
+      const target = currentAll.find((p) => p.id === pageId && !p.deletedAt);
+      if (!target) return;
+
+      const now = Date.now();
+      const trashedTarget: NotebookPage = {
+        ...target,
+        deletedAt: now,
+        version: (target.version ?? 1) + 1,
+        syncDirty: true,
+        updatedAt: now,
+      };
+
+      const remainingActive = currentAll
+        .filter((p) => !p.deletedAt && p.id !== pageId)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.createdAt - b.createdAt);
+
+      const changed: NotebookPage[] = [trashedTarget];
+      const nextActiveList: NotebookPage[] = [];
+
+      if (remainingActive.length === 0) {
+        const fresh = createBlankPage(0);
+        nextActiveList.push(fresh);
+        changed.push(fresh);
+      } else {
+        remainingActive.forEach((p, idx) => {
+          const needsOrder = p.order !== idx;
+          const needsUnlink = p.continuedFromPageId === pageId;
+          if (needsOrder || needsUnlink) {
+            const updated: NotebookPage = {
+              ...p,
+              order: idx,
+              continuedFromPageId: needsUnlink ? null : p.continuedFromPageId,
+              version: (p.version ?? 1) + 1,
+              syncDirty: true,
+              updatedAt: now,
+            };
+            nextActiveList.push(updated);
+            changed.push(updated);
+          } else {
+            nextActiveList.push(p);
+          }
+        });
+      }
+
+      const otherTrashed = currentAll.filter((p) => Boolean(p.deletedAt));
+      const nextAll = [...nextActiveList, trashedTarget, ...otherTrashed];
+      commitPages(nextAll);
+
+      const oldIdx = activePages.findIndex((p) => p.id === pageId);
+      const nextFocusIdx = Math.min(Math.max(0, oldIdx), nextActiveList.length - 1);
+      setActivePageId(nextActiveList[nextFocusIdx].id);
+
+      scheduleLocalSave(changed, true);
+      void flushLocalSaves();
+      setNotice({tone: 'info', message: 'Page moved to Trash. You can restore it from Pages → Trash.'});
+    },
+    [activePages, commitPages, flushLocalSaves, scheduleLocalSave]
+  );
+
+  // Restore a page from Trash back into active notebook
+  const handleRestorePage = useCallback(
+    (pageId: string) => {
+      const currentAll = pagesRef.current;
+      const target = currentAll.find((p) => p.id === pageId && p.deletedAt);
+      if (!target) return;
+
+      const activeCount = currentAll.filter((p) => !p.deletedAt).length;
+      const now = Date.now();
+      const restored: NotebookPage = {
+        ...target,
+        deletedAt: null,
+        order: activeCount,
+        version: (target.version ?? 1) + 1,
+        syncDirty: true,
+        updatedAt: now,
+      };
+
+      const nextAll = currentAll.map((p) => (p.id === pageId ? restored : p));
+      commitPages(nextAll);
+      setActivePageId(restored.id);
+      scheduleLocalSave([restored], true);
+      void flushLocalSaves();
+      setNotice({tone: 'info', message: 'Page restored from Trash.'});
+    },
+    [commitPages, flushLocalSaves, scheduleLocalSave]
+  );
+
+  // Permanently delete a page from Trash (IndexedDB + Firestore)
+  const handleDeleteForever = useCallback(
+    async (pageId: string) => {
+      const currentUser = userRef.current;
+      if (currentUser && !onlineRef.current && knownRemoteVersionsRef.current.has(pageId)) {
+        setNotice({
+          tone: 'error',
+          message: 'Connect to the internet to delete synced pages permanently.',
+        });
+        return;
+      }
+
+      dirtyLocalRef.current.delete(pageId);
+      const nextAll = pagesRef.current.filter((p) => p.id !== pageId);
+      commitPages(nextAll);
+
+      try {
+        await deletePageById(pageId);
+        if (currentUser && knownRemoteVersionsRef.current.has(pageId)) {
+          await permanentlyDeleteCloudPage(currentUser.uid, pageId);
+          knownRemoteVersionsRef.current.delete(pageId);
+        }
+      } catch {
+        setNotice({
+          tone: 'error',
+          message: 'Could not delete from the cloud right now. Try again when online.',
+        });
+      }
+    },
+    [commitPages]
+  );
+
+  const handleFieldChange = useCallback(
+    (
+      pageId: string,
+      field: 'heading' | 'subheading' | 'date' | 'day' | 'time' | 'note',
+      value: string
+    ) => {
+      const currentList = pagesRef.current;
+      const idx = currentList.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+
+      const prevPage = currentList[idx];
+      const nextPage: NotebookPage = {
+        ...prevPage,
+        [field]: value,
+        version: (prevPage.version ?? 1) + 1,
+        syncDirty: true,
+        updatedAt: Date.now(),
+      };
+      if (field === 'date') {
+        const autoDay = getDayNameFromDateString(value);
+        if (autoDay) {
+          nextPage.day = autoDay;
+        }
+      }
+
+      const nextList = [...currentList];
+      nextList[idx] = nextPage;
+      commitPages(nextList);
+      scheduleLocalSave([nextPage], true);
+    },
+    [commitPages, scheduleLocalSave]
+  );
+
+  const handleBodyChange = useCallback(
+    (pageId: string, value: string, caretOffset: number | null) => {
+      const currentAll = pagesRef.current;
+      const trashedList = currentAll.filter((p) => Boolean(p.deletedAt));
+      const activeList = currentAll
+        .filter((p) => !p.deletedAt)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.createdAt - b.createdAt);
+
+      const idx = activeList.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+
+      const updatedBase: NotebookPage = {
+        ...activeList[idx],
+        body: value,
+        version: (activeList[idx].version ?? 1) + 1,
+        syncDirty: true,
+        updatedAt: Date.now(),
+      };
+      const workingList = [...activeList];
+      workingList[idx] = updatedBase;
+
+      const result = cascadePageOverflow(workingList, idx, caretOffset);
+      const changedMap = new Map<string, NotebookPage>();
+      changedMap.set(
+        updatedBase.id,
+        result.pages.find((p) => p.id === updatedBase.id) ?? updatedBase
+      );
+      for (const p of result.changedPages) {
+        changedMap.set(p.id, p);
+      }
+
+      const nextAll = [...result.pages, ...trashedList];
+      commitPages(nextAll);
+      scheduleLocalSave(Array.from(changedMap.values()), true);
+
+      if (result.targetPageId !== pageId) {
+        setTurnDirection('next');
+        setActivePageId(result.targetPageId);
+        setPendingCaretOffset(result.targetCaretOffset ?? 0);
+        deskRef.current?.scrollTo({top: 0, behavior: 'auto'});
+      }
+    },
+    [commitPages, scheduleLocalSave]
+  );
+
+  const handleBackspaceAtStart = useCallback(
+    (pageId: string) => {
+      const idx = activePages.findIndex((p) => p.id === pageId);
+      if (idx <= 0) return;
+      const prevPage = activePages[idx - 1];
+      setTurnDirection('prev');
+      setActivePageId(prevPage.id);
+      setPendingCaretOffset(prevPage.body.length);
+    },
+    [activePages]
+  );
+
+  const handleJumpSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const parsed = parseInt(jumpInput, 10);
+    if (Number.isNaN(parsed)) {
+      setJumpInput(String(activeIndex + 1));
+      return;
+    }
+    const targetIdx = Math.max(0, Math.min(activePages.length - 1, parsed - 1));
+    navigateToPageIndex(targetIdx);
+    setJumpInput(String(targetIdx + 1));
+  };
+
+  const handleSignIn = async () => {
+    try {
+      await signInWithPopup(auth, googleProvider);
+      setNotice(null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('popup-closed-by-user')) return;
+      if (message.includes('unauthorized-domain')) {
+        setNotice({
+          tone: 'error',
+          message:
+            'This web address is not allowed for Google sign-in yet. Add it under Firebase Console → Authentication → Settings → Authorized domains.',
+        });
+        return;
+      }
+      setNotice({
+        tone: 'error',
+        message: 'Could not sign in right now. Check your connection and try again.',
+      });
+    }
+  };
+
+  const handleSignOut = async () => {
+    await flushLocalSaves();
+    if (cloudSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = null;
+    }
+    await signOut(auth);
+  };
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K search, Alt+Arrow turn pages, Alt+N new page
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsSearchOpen(true);
+        return;
+      }
+      if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        navigateToPageIndex(activeIndex - 1, 'prev');
+        return;
+      }
+      if (e.altKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        navigateToPageIndex(activeIndex + 1, 'next');
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        handleAddPage();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeIndex, handleAddPage, navigateToPageIndex]);
+
+  const previousPageNumber = useMemo(() => {
+    if (!activePage || !activePage.continuedFromPageId) return null;
+    const prevIdx = activePages.findIndex((p) => p.id === activePage.continuedFromPageId);
+    return prevIdx >= 0 ? prevIdx + 1 : null;
+  }, [activePage, activePages]);
+
+  const statusMeta = useMemo(() => {
+    if (saveState === 'loading') return {text: 'Opening…', className: 'text-slate-500'};
+    if (saveState === 'saving') return {text: 'Saving…', className: 'text-slate-500'};
+    if (saveState === 'error') return {text: 'Save issue', className: 'font-medium text-red-700'};
+
+    if (user) {
+      if (cloudSyncState === 'syncing') {
+        return {text: 'Syncing…', className: 'text-slate-500'};
+      }
+      if (cloudSyncState === 'synced' && !timer.hasUnsyncedSessions) {
+        return {text: 'Saved online ✓', className: 'font-medium text-emerald-700'};
+      }
+      return {text: 'Not synced yet', className: 'font-medium text-amber-700'};
+    }
+
+    return {
+      text: isOnline ? 'Saved on device' : 'Offline · Saved',
+      className: 'text-slate-500',
+    };
+  }, [cloudSyncState, isOnline, saveState, timer.hasUnsyncedSessions, user]);
+
+  const canGoPrev = activeIndex > 0;
+  const canGoNext = activeIndex < activePages.length - 1;
+
+  return (
+    <div className="flex h-full flex-col bg-[#e6eaef] text-slate-900">
+      {/* Compact single-row top bar */}
+      <header className="no-print sticky top-0 z-30 flex h-13 shrink-0 items-center justify-between gap-2 border-b border-slate-300/80 bg-white/95 px-3 backdrop-blur-sm sm:h-14 sm:px-5 lg:gap-6">
+        {/* Left: Pages toggle + brand title */}
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <button
+            type="button"
+            onClick={() => setIsIndexOpen(true)}
+            aria-label="Open pages and Trash"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] cursor-pointer"
+          >
+            <List className="h-5 w-5" aria-hidden="true" />
+          </button>
+          <span
+            className="truncate text-[17px] font-semibold tracking-tight text-slate-900 whitespace-nowrap"
+            style={{fontFamily: 'var(--font-paper)'}}
+          >
+            Jayraj Notebook
+          </span>
+        </div>
+
+        {/* Center (Desktop): Page turn + Jump to page + honest sync status */}
+        <div className="hidden items-center gap-4 md:flex">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => navigateToPageIndex(activeIndex - 1, 'prev')}
+              disabled={!canGoPrev}
+              aria-label="Previous page"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
+            >
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5 text-sm text-slate-600">
+              <label htmlFor="desktop-page-jump" className="sr-only">
+                Jump to page number
+              </label>
+              <input
+                id="desktop-page-jump"
+                type="text"
+                inputMode="numeric"
+                value={jumpInput}
+                onChange={(e) => setJumpInput(e.target.value.replace(/[^\d]/g, ''))}
+                onBlur={handleJumpSubmit}
+                className="h-8 w-11 rounded-md border border-slate-300 bg-slate-50 text-center text-sm font-medium text-slate-900 tabular-nums focus:border-[#2563EB] focus:bg-white focus:outline-none"
+              />
+              <span className="text-slate-400 tabular-nums whitespace-nowrap">
+                of {activePages.length}
+              </span>
+            </form>
+
+            <button
+              type="button"
+              onClick={() => navigateToPageIndex(activeIndex + 1, 'next')}
+              disabled={!canGoNext}
+              aria-label="Next page"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
+            >
+              <ChevronRight className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <span className={`text-xs whitespace-nowrap ${statusMeta.className}`}>
+            {statusMeta.text}
+          </span>
+        </div>
+
+        {/* Right: Search, Install, Sign in/Account, New Page */}
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={() => setIsSearchOpen(true)}
+            aria-label="Search pages"
+            className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1.5 rounded-lg px-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer sm:px-2.5"
+          >
+            <Search className="h-4 w-4" aria-hidden="true" />
+            <span className="hidden lg:inline">Search</span>
+          </button>
+
+          <PWAInstallButton />
+
+          <AccountMenu
+            user={user}
+            authReady={authReady}
+            syncState={
+              cloudSyncState === 'synced' && timer.hasUnsyncedSessions
+                ? 'unsynced'
+                : cloudSyncState
+            }
+            isOnline={isOnline}
+            onSignIn={() => void handleSignIn()}
+            onSignOut={() => void handleSignOut()}
+            onSyncNow={() => {
+              void flushCloudSync();
+              void timer.flushSessionSync();
+            }}
+          />
+
+          <button
+            type="button"
+            onClick={handleAddPage}
+            aria-label="Add new page"
+            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[#1E293B] px-2.5 text-sm font-medium text-white transition-colors hover:bg-[#334155] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer sm:px-3.5"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span className="hidden sm:inline">New page</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Non-blocking notice banner (conflicts, Trash feedback, or auth errors) */}
+      {notice && (
+        <div
+          className={`no-print flex items-center justify-center gap-3 border-b px-4 py-2 text-xs ${
+            notice.tone === 'error'
+              ? 'border-red-200 bg-red-50 text-red-800'
+              : 'border-slate-200 bg-white text-slate-700'
+          }`}
+          role="status"
+        >
+          <span>{notice.message}</span>
+          {notice.jumpToPageId && (
+            <button
+              type="button"
+              onClick={() => {
+                navigateToPageId(notice.jumpToPageId!);
+                setNotice(null);
+              }}
+              className="font-medium text-[#2563EB] underline underline-offset-2 hover:text-blue-700 cursor-pointer"
+            >
+              View copy
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            aria-label="Dismiss message"
+            className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded hover:bg-black/5 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Main A4 notebook desk canvas */}
+      <main
+        ref={deskRef}
+        className="print-canvas relative flex flex-1 flex-col items-center gap-4 overflow-x-hidden overflow-y-auto px-3 py-4 pb-20 sm:px-6 sm:py-6 md:pb-12"
+      >
+        {/* Subtle desktop side page-turn buttons flanking the A4 sheet */}
+        {canGoPrev && (
+          <button
+            type="button"
+            onClick={() => navigateToPageIndex(activeIndex - 1, 'prev')}
+            aria-label="Turn to previous page"
+            className="no-print fixed top-1/2 left-4 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-slate-300/80 bg-white/90 text-slate-700 shadow-sm transition-colors hover:bg-white hover:text-slate-950 lg:inline-flex cursor-pointer"
+          >
+            <ChevronLeft className="h-5 w-5" aria-hidden="true" />
+          </button>
+        )}
+
+        {canGoNext && (
+          <button
+            type="button"
+            onClick={() => navigateToPageIndex(activeIndex + 1, 'next')}
+            aria-label="Turn to next page"
+            className="no-print fixed top-1/2 right-4 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-slate-300/80 bg-white/90 text-slate-700 shadow-sm transition-colors hover:bg-white hover:text-slate-950 lg:inline-flex cursor-pointer"
+          >
+            <ChevronRight className="h-5 w-5" aria-hidden="true" />
+          </button>
+        )}
+
+        <PracticeTimerBar
+          activeTimer={timer.activeTimer}
+          elapsedPracticeMs={timer.elapsedPracticeMs}
+          needsCheckIn={timer.needsCheckIn}
+          checkInRemainingSeconds={timer.checkInRemainingSeconds}
+          breakSummary={timer.breakSummary}
+          pauseLimitMinutes={timer.pauseLimitMinutes}
+          sessionCount={timer.sessions.length}
+          nowMs={timer.nowMs}
+          onPauseLimitChange={timer.setPauseLimit}
+          onStartReading={timer.startReading}
+          onStopReading={timer.stopReading}
+          onConfirmStillStudying={timer.confirmStillStudying}
+          onOpenHistory={() => setIsHistoryOpen(true)}
+        />
+
+        {activePage ? (
+          <A4LinedPage
+            key={activePage.id}
+            page={activePage}
+            pageNumber={activeIndex + 1}
+            previousPageNumber={previousPageNumber}
+            scale={pageScale}
+            turnDirection={turnDirection}
+            pendingCaretOffset={pendingCaretOffset}
+            onPendingCaretApplied={() => setPendingCaretOffset(null)}
+            onFieldChange={handleFieldChange}
+            onBodyChange={handleBodyChange}
+            onBackspaceAtStart={handleBackspaceAtStart}
+            onTypingActivity={timer.recordTypingActivity}
+          />
+        ) : (
+          <div className="flex h-64 items-center justify-center text-sm text-slate-500">
+            Opening your notebook…
+          </div>
+        )}
+      </main>
+
+      {/* Mobile bottom thumb-friendly page turn bar (compact, 52px) */}
+      <nav
+        aria-label="Page navigation"
+        className="no-print fixed right-0 bottom-0 left-0 z-30 flex h-[52px] items-center justify-between border-t border-slate-300/80 bg-white/95 px-2.5 backdrop-blur-sm md:hidden"
+      >
+        <button
+          type="button"
+          onClick={() => navigateToPageIndex(activeIndex - 1, 'prev')}
+          disabled={!canGoPrev}
+          className="inline-flex min-h-[44px] items-center gap-0.5 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+        >
+          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+          <span>Prev</span>
+        </button>
+
+        <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5 text-[11px] text-slate-500">
+          <label htmlFor="mobile-page-jump" className="sr-only">
+            Jump to page number
+          </label>
+          <input
+            id="mobile-page-jump"
+            type="text"
+            inputMode="numeric"
+            value={jumpInput}
+            onChange={(e) => setJumpInput(e.target.value.replace(/[^\d]/g, ''))}
+            onBlur={handleJumpSubmit}
+            className="h-8 w-9 rounded-md border border-slate-300 bg-slate-50 text-center text-xs font-medium text-slate-900 tabular-nums focus:border-[#2563EB] focus:bg-white focus:outline-none"
+          />
+          <span className="tabular-nums">/{activePages.length}</span>
+          <span aria-hidden="true">·</span>
+          <span className={`whitespace-nowrap ${statusMeta.className}`}>
+            {statusMeta.text}
+          </span>
+        </form>
+
+        <button
+          type="button"
+          onClick={() => navigateToPageIndex(activeIndex + 1, 'next')}
+          disabled={!canGoNext}
+          className="inline-flex min-h-[44px] items-center gap-0.5 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+        >
+          <span>Next</span>
+          <ChevronRight className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </nav>
+
+      <PageIndexDrawer
+        isOpen={isIndexOpen}
+        pages={activePages}
+        trashedPages={trashedPages}
+        activePageId={activePageId}
+        onClose={() => setIsIndexOpen(false)}
+        onSelectPage={navigateToPageId}
+        onAddPage={handleAddPage}
+        onTrashPage={handleTrashPage}
+        onRestorePage={handleRestorePage}
+        onDeleteForever={(id) => void handleDeleteForever(id)}
+      />
+
+      <SearchModal
+        isOpen={isSearchOpen}
+        pages={activePages}
+        onClose={() => setIsSearchOpen(false)}
+        onSelectPage={navigateToPageId}
+      />
+
+      <SessionHistoryModal
+        isOpen={isHistoryOpen}
+        sessions={timer.sessions}
+        onClose={() => setIsHistoryOpen(false)}
+        onDeleteSession={(id) => void timer.deleteSession(id)}
+      />
+    </div>
+  );
+}

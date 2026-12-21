@@ -1,0 +1,284 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Shared hardened primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalId(val) {
+      return val == null || isValidId(val);
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidNotebookPage(data, userId, pageId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'order',
+          'heading',
+          'subheading',
+          'date',
+          'day',
+          'time',
+          'note',
+          'body',
+          'continuedFromPageId',
+          'conflictFromPageId',
+          'version',
+          'createdAt',
+          'updatedAt',
+          'deletedAt',
+          'cloudCreatedAt',
+          'cloudUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'order',
+          'heading',
+          'subheading',
+          'date',
+          'day',
+          'time',
+          'note',
+          'body',
+          'continuedFromPageId',
+          'conflictFromPageId',
+          'version',
+          'createdAt',
+          'updatedAt',
+          'deletedAt',
+          'cloudCreatedAt',
+          'cloudUpdatedAt'
+        ])
+        && data.id == pageId
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.order is number
+        && data.order >= 0
+        && data.order <= 100000
+        && data.heading is string && data.heading.size() <= 300
+        && data.subheading is string && data.subheading.size() <= 400
+        && data.date is string && data.date.size() <= 32 && data.date.matches('^$|^\\d{4}-\\d{2}-\\d{2}$')
+        && data.day is string && data.day.size() <= 40
+        && data.time is string && data.time.size() <= 16 && data.time.matches('^$|^\\d{2}:\\d{2}$')
+        && data.note is string && data.note.size() <= 600
+        && data.body is string && data.body.size() <= 60000
+        && isOptionalId(data.continuedFromPageId)
+        && isOptionalId(data.conflictFromPageId)
+        && data.version is number && data.version >= 1 && data.version <= 1000000000
+        && data.createdAt is number && data.createdAt >= 0
+        && data.updatedAt is number && data.updatedAt >= 0
+        && (data.deletedAt == null || (data.deletedAt is number && data.deletedAt >= 0))
+        && data.cloudCreatedAt is timestamp
+        && data.cloudUpdatedAt is timestamp;
+    }
+
+    function isValidPracticeSession(data, userId, sessionId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'deviceId',
+          'mode',
+          'date',
+          'startedAt',
+          'endedAt',
+          'durationMs',
+          'pauseLimitMinutes',
+          'autoStopped',
+          'stopReason',
+          'createdAt',
+          'updatedAt',
+          'cloudCreatedAt',
+          'cloudUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'deviceId',
+          'mode',
+          'date',
+          'startedAt',
+          'endedAt',
+          'durationMs',
+          'pauseLimitMinutes',
+          'autoStopped',
+          'stopReason',
+          'createdAt',
+          'updatedAt',
+          'cloudCreatedAt',
+          'cloudUpdatedAt'
+        ])
+        && data.id == sessionId
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 64 && data.deviceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.mode is string && (data.mode == 'typing' || data.mode == 'reading')
+        && data.date is string && data.date.size() <= 32 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.startedAt is number && data.startedAt >= 0
+        && data.endedAt is number && data.endedAt >= data.startedAt
+        && data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 86400000
+        && data.pauseLimitMinutes is number
+        && (
+          data.pauseLimitMinutes == 1
+          || data.pauseLimitMinutes == 2
+          || data.pauseLimitMinutes == 3
+          || data.pauseLimitMinutes == 5
+          || data.pauseLimitMinutes == 10
+        )
+        && data.autoStopped is bool
+        && data.stopReason is string && data.stopReason.size() <= 64
+        && data.createdAt is number && data.createdAt >= 0
+        && data.updatedAt is number && data.updatedAt >= 0
+        && data.cloudCreatedAt is timestamp
+        && data.cloudUpdatedAt is timestamp;
+    }
+
+    // ---- Private user notebook pages ----
+    match /users/{userId}/pages/{pageId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(pageId)
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      allow list: if isVerifiedOwner(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(pageId)
+        && isValidNotebookPage(incoming(), userId, pageId)
+        && incoming().cloudCreatedAt == request.time
+        && incoming().cloudUpdatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(pageId)
+        && isValidNotebookPage(incoming(), userId, pageId)
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().cloudCreatedAt == existing().cloudCreatedAt
+        && incoming().cloudUpdatedAt == request.time
+        && incoming().version >= existing().version
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'order',
+            'heading',
+            'subheading',
+            'date',
+            'day',
+            'time',
+            'note',
+            'body',
+            'continuedFromPageId',
+            'conflictFromPageId',
+            'version',
+            'updatedAt',
+            'cloudUpdatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'order',
+            'deletedAt',
+            'version',
+            'updatedAt',
+            'cloudUpdatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'order',
+            'heading',
+            'subheading',
+            'date',
+            'day',
+            'time',
+            'note',
+            'body',
+            'continuedFromPageId',
+            'conflictFromPageId',
+            'deletedAt',
+            'version',
+            'updatedAt',
+            'cloudUpdatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(pageId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // ---- Private user practice timer sessions ----
+    match /users/{userId}/sessions/{sessionId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(sessionId)
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      allow list: if isVerifiedOwner(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(sessionId)
+        && isValidPracticeSession(incoming(), userId, sessionId)
+        && incoming().cloudCreatedAt == request.time
+        && incoming().cloudUpdatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(sessionId)
+        && isValidPracticeSession(incoming(), userId, sessionId)
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().deviceId == existing().deviceId
+        && incoming().mode == existing().mode
+        && incoming().startedAt == existing().startedAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().cloudCreatedAt == existing().cloudCreatedAt
+        && incoming().cloudUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'endedAt',
+          'durationMs',
+          'autoStopped',
+          'stopReason',
+          'updatedAt',
+          'cloudUpdatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(sessionId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

@@ -1,0 +1,236 @@
+{
+  "entities": {
+    "NotebookPage": {
+      "title": "NotebookPage",
+      "description": "A single lined A4 page belonging exclusively to one authenticated user, supporting soft deletion (Trash) and conflict-safe revision tracking.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique page identifier matching the Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the page owner."
+        },
+        "order": {
+          "type": "number",
+          "description": "Zero-based display order index of the page inside the notebook."
+        },
+        "heading": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Editable heading line at the top of the page."
+        },
+        "subheading": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Editable subheading line beneath the heading."
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^$|^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Editable ISO date string (YYYY-MM-DD) or empty."
+        },
+        "day": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Editable weekday label."
+        },
+        "time": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^$|^\\d{2}:\\d{2}$",
+          "description": "Editable 24-hour time string (HH:MM) or empty."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "Short editable note or reference line."
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 60000,
+          "description": "Main lined writing area content for the A4 sheet."
+        },
+        "continuedFromPageId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional ID of the previous page when text overflowed automatically (or null)."
+        },
+        "conflictFromPageId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional ID of the original page when kept as a conflict copy (or null)."
+        },
+        "version": {
+          "type": "number",
+          "description": "Monotonic positive revision number used for multi-device conflict detection."
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Client creation timestamp in epoch milliseconds."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Client last edit timestamp in epoch milliseconds."
+        },
+        "deletedAt": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp when moved to Trash, or null when active."
+        },
+        "cloudCreatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned Firestore creation timestamp (request.time)."
+        },
+        "cloudUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned Firestore last-updated timestamp (request.time)."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "order",
+        "heading",
+        "subheading",
+        "date",
+        "day",
+        "time",
+        "note",
+        "body",
+        "continuedFromPageId",
+        "conflictFromPageId",
+        "version",
+        "createdAt",
+        "updatedAt",
+        "deletedAt",
+        "cloudCreatedAt",
+        "cloudUpdatedAt"
+      ]
+    },
+    "PracticeSession": {
+      "title": "PracticeSession",
+      "description": "A recorded typing or reading practice session stored with exact timestamps so durations remain accurate offline and overlapping intervals are never double-counted across devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique session identifier matching the Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the session owner."
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Anonymous per-browser identifier to distinguish devices during sync."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["typing", "reading"],
+          "description": "Whether the session came from typing or studying without writing."
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Local ISO calendar date when the session started."
+        },
+        "startedAt": {
+          "type": "number",
+          "description": "Session start timestamp in epoch milliseconds."
+        },
+        "endedAt": {
+          "type": "number",
+          "description": "Session end timestamp in epoch milliseconds."
+        },
+        "durationMs": {
+          "type": "number",
+          "description": "Practice duration in milliseconds (endedAt - startedAt)."
+        },
+        "pauseLimitMinutes": {
+          "type": "number",
+          "enum": [1, 2, 3, 5, 10],
+          "description": "Pause limit chosen for the session."
+        },
+        "autoStopped": {
+          "type": "boolean",
+          "description": "True if the session ended due to a pause timeout or missed check-in."
+        },
+        "stopReason": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Short reason describing how the session ended."
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Client creation timestamp in epoch milliseconds."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Client last updated timestamp in epoch milliseconds."
+        },
+        "cloudCreatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned Firestore creation timestamp (request.time)."
+        },
+        "cloudUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned Firestore last-updated timestamp (request.time)."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "deviceId",
+        "mode",
+        "date",
+        "startedAt",
+        "endedAt",
+        "durationMs",
+        "pauseLimitMinutes",
+        "autoStopped",
+        "stopReason",
+        "createdAt",
+        "updatedAt",
+        "cloudCreatedAt",
+        "cloudUpdatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/pages/{pageId}": {
+      "schema": {
+        "$ref": "#/entities/NotebookPage"
+      },
+      "description": "Private notebook pages owned exclusively by {userId}. Active pages have deletedAt == null; Trash pages have a numeric deletedAt timestamp."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": {
+        "$ref": "#/entities/PracticeSession"
+      },
+      "description": "Private practice timer sessions owned exclusively by {userId}."
+    }
+  }
+}
