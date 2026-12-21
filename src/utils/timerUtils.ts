@@ -19,6 +19,28 @@ export function getLocalDateKey(timestampMs: number): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
+/**
+ * Returns local 00:00:00.000 of the calendar day immediately after `timestampMs`.
+ * Forgotten breaks automatically stop counting at this boundary.
+ */
+export function getMidnightAfter(timestampMs: number): number {
+  const d = new Date(timestampMs);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime();
+}
+
+export function getBreakElapsedInfo(
+  breakStartedAt: number,
+  nowMs: number
+): {breakDurationMs: number; cappedAtMidnight: boolean} {
+  const midnightCutoff = getMidnightAfter(breakStartedAt);
+  const cappedAtMidnight = nowMs >= midnightCutoff;
+  const effectiveEnd = cappedAtMidnight ? midnightCutoff : nowMs;
+  return {
+    breakDurationMs: Math.max(0, effectiveEnd - breakStartedAt),
+    cappedAtMidnight,
+  };
+}
+
 export function formatClockTime(timestampMs: number): string {
   const d = new Date(timestampMs);
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;

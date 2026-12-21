@@ -94,6 +94,13 @@ export interface BreakSummary {
   stopReason: string;
 }
 
+export interface BookClosedState {
+  bookClosed: boolean;
+  closedAt: number | null;
+  stateUpdatedAt: number;
+  syncDirty?: boolean;
+}
+
 export interface PageSearchResult {
   pageId: string;
   pageNumber: number;

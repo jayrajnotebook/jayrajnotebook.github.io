@@ -217,6 +217,44 @@
         "cloudCreatedAt",
         "cloudUpdatedAt"
       ]
+    },
+    "TimerSyncState": {
+      "title": "TimerSyncState",
+      "description": "Synced book closed/open state for the practice timer so Close book synchronizes across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "bookClosed": {
+          "type": "boolean",
+          "description": "True when the user explicitly tapped Close book."
+        },
+        "closedAt": {
+          "type": "number",
+          "description": "Epoch ms timestamp when Close book was tapped, or null when open."
+        },
+        "stateUpdatedAt": {
+          "type": "number",
+          "description": "Client epoch ms timestamp when the closed/open state last changed."
+        },
+        "cloudUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned Firestore last-updated timestamp (request.time)."
+        }
+      },
+      "required": [
+        "ownerId",
+        "bookClosed",
+        "closedAt",
+        "stateUpdatedAt",
+        "cloudUpdatedAt"
+      ]
     }
   },
   "firestore": {
@@ -231,6 +269,12 @@
         "$ref": "#/entities/PracticeSession"
       },
       "description": "Private practice timer sessions owned exclusively by {userId}."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/TimerSyncState"
+      },
+      "description": "Private per-user settings document (timerState) storing synced book closed/open state."
     }
   }
 }

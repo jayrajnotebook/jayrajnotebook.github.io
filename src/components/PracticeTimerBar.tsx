@@ -1,4 +1,4 @@
-import {BookOpen, History, Square} from 'lucide-react';
+import {Book, BookOpen, History, Square} from 'lucide-react';
 import {
   PAUSE_LIMIT_OPTIONS,
   type ActiveTimerState,
@@ -13,12 +13,16 @@ interface PracticeTimerBarProps {
   needsCheckIn: boolean;
   checkInRemainingSeconds: number;
   breakSummary: BreakSummary | null;
+  breakDurationMs: number;
+  breakCappedAtMidnight: boolean;
+  bookClosed: boolean;
+  lastPracticeDurationMs: number | null;
   pauseLimitMinutes: PauseLimitMinutes;
   sessionCount: number;
-  nowMs: number;
   onPauseLimitChange: (limit: PauseLimitMinutes) => void;
   onStartReading: () => void;
   onStopReading: () => void;
+  onCloseBook: () => void;
   onConfirmStillStudying: () => void;
   onOpenHistory: () => void;
 }
@@ -29,20 +33,21 @@ export function PracticeTimerBar({
   needsCheckIn,
   checkInRemainingSeconds,
   breakSummary,
+  breakDurationMs,
+  breakCappedAtMidnight,
+  bookClosed,
+  lastPracticeDurationMs,
   pauseLimitMinutes,
   sessionCount,
-  nowMs,
   onPauseLimitChange,
   onStartReading,
   onStopReading,
+  onCloseBook,
   onConfirmStillStudying,
   onOpenHistory,
 }: PracticeTimerBarProps) {
   const isPractising = activeTimer !== null;
   const isReading = activeTimer?.mode === 'reading';
-  const liveBreakMs = breakSummary
-    ? Math.max(0, nowMs - breakSummary.breakStartedAt)
-    : 0;
 
   return (
     <section
@@ -67,14 +72,35 @@ export function PracticeTimerBar({
                 {isReading ? 'Reading / reciting' : 'Typing'}
               </span>
             </>
+          ) : bookClosed ? (
+            <>
+              <span className="font-semibold text-slate-700 whitespace-nowrap">
+                Book closed
+              </span>
+              {lastPracticeDurationMs !== null && (
+                <>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                  <span className="text-xs text-slate-500 tabular-nums">
+                    Last practice: {formatDurationCompact(lastPracticeDurationMs)}
+                  </span>
+                </>
+              )}
+            </>
           ) : breakSummary ? (
             <>
               <span className="font-semibold text-amber-700 whitespace-nowrap">
                 On break
               </span>
               <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                {formatTimerClock(liveBreakMs)}
+                {formatTimerClock(breakDurationMs)}
               </span>
+              {breakCappedAtMidnight && (
+                <span className="text-xs text-slate-500 whitespace-nowrap">
+                  (stopped at midnight)
+                </span>
+              )}
               <span aria-hidden="true" className="text-slate-300">
                 ·
               </span>
@@ -85,7 +111,7 @@ export function PracticeTimerBar({
                 ·
               </span>
               <span className="hidden text-xs text-slate-500 tabular-nums sm:inline">
-                Break: {formatDurationCompact(liveBreakMs)}
+                Break: {formatDurationCompact(breakDurationMs)}
               </span>
             </>
           ) : (
@@ -95,7 +121,7 @@ export function PracticeTimerBar({
           )}
         </div>
 
-        {/* Controls: Pause limit, Study without writing / Stop, History */}
+        {/* Controls: Pause limit, Study without writing / Stop, Close book, History */}
         <div className="flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-1.5 text-xs text-slate-500 whitespace-nowrap">
             <span>Pause</span>
@@ -133,6 +159,17 @@ export function PracticeTimerBar({
             >
               <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Study without writing</span>
+            </button>
+          )}
+
+          {!bookClosed && (
+            <button
+              type="button"
+              onClick={onCloseBook}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Book className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Close book</span>
             </button>
           )}
 

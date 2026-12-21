@@ -7,8 +7,8 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
-    // Relative base so the app works on both root domains and GitHub Pages subpaths.
-    base: './',
+    // Root base path for GitHub Pages user site (https://jayrajnotebook.github.io/).
+    base: '/',
     plugins: [
       react(),
       tailwindcss(),
@@ -22,30 +22,30 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         manifest: {
-          id: './',
+          id: '/',
           name: 'Jayraj Notebook',
           short_name: 'Jayraj Note',
           description: 'An installable, offline-ready lined A4 notebook with automatic local saving.',
           theme_color: '#1E293B',
           background_color: '#E9EDF2',
           display: 'standalone',
-          start_url: './',
-          scope: './',
+          start_url: '/',
+          scope: '/',
           icons: [
             {
-              src: './pwa-192x192.png',
+              src: '/pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: './pwa-512x512.png',
+              src: '/pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: './pwa-maskable-512x512.png',
+              src: '/pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -87,7 +87,8 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          // registerDevSW calls import.meta.hot.send(), which throws when HMR is disabled.
+          enabled: process.env.DISABLE_HMR !== 'true',
           type: 'module',
         },
       }),

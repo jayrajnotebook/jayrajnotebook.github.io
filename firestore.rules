@@ -275,9 +275,68 @@ service cloud.firestore {
           'cloudUpdatedAt'
         ]);
 
+      // Session deletion strictly restricted to verified owner
       allow delete: if isVerifiedOwner(userId)
         && isValidId(userId)
         && isValidId(sessionId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // ---- Private user timer settings (synced Close book state) ----
+    function isValidTimerSyncState(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'bookClosed',
+          'closedAt',
+          'stateUpdatedAt',
+          'cloudUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'bookClosed',
+          'closedAt',
+          'stateUpdatedAt',
+          'cloudUpdatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.bookClosed is bool
+        && (data.closedAt == null || (data.closedAt is number && data.closedAt >= 0))
+        && data.stateUpdatedAt is number && data.stateUpdatedAt >= 0
+        && data.cloudUpdatedAt is timestamp;
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && settingId == 'timerState'
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && settingId == 'timerState'
+        && isValidTimerSyncState(incoming(), userId)
+        && incoming().cloudUpdatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && settingId == 'timerState'
+        && isValidTimerSyncState(incoming(), userId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().cloudUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'bookClosed',
+          'closedAt',
+          'stateUpdatedAt',
+          'cloudUpdatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && settingId == 'timerState'
         && existing().ownerId == request.auth.uid;
     }
   }

@@ -143,13 +143,14 @@ export default function App() {
     return () => ro.disconnect();
   }, []);
 
-  // Firebase Auth listener + startup Firestore connection check
+  // Firebase Auth listener + signed-in Firestore connection check
   useEffect(() => {
-    void testConnection();
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
-      if (!nextUser) {
+      if (nextUser) {
+        void testConnection();
+      } else {
         initialCloudSyncDoneRef.current = false;
         knownRemoteVersionsRef.current.clear();
         setCloudSyncState('signed-out');
@@ -1112,12 +1113,16 @@ export default function App() {
           needsCheckIn={timer.needsCheckIn}
           checkInRemainingSeconds={timer.checkInRemainingSeconds}
           breakSummary={timer.breakSummary}
+          breakDurationMs={timer.breakDurationMs}
+          breakCappedAtMidnight={timer.breakCappedAtMidnight}
+          bookClosed={timer.bookClosed}
+          lastPracticeDurationMs={timer.lastPracticeDurationMs}
           pauseLimitMinutes={timer.pauseLimitMinutes}
           sessionCount={timer.sessions.length}
-          nowMs={timer.nowMs}
           onPauseLimitChange={timer.setPauseLimit}
           onStartReading={timer.startReading}
           onStopReading={timer.stopReading}
+          onCloseBook={timer.closeBook}
           onConfirmStillStudying={timer.confirmStillStudying}
           onOpenHistory={() => setIsHistoryOpen(true)}
         />

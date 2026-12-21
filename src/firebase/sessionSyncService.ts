@@ -206,3 +206,96 @@ export async function deleteCloudSession(uid: string, sessionId: string): Promis
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }
 }
+
+export function subscribeToTimerState(
+  uid: string,
+  onState: (state: {bookClosed: boolean; closedAt: number | null; stateUpdatedAt: number} | null) => void,
+  onError: (error: unknown) => void
+): () => void {
+  const docPath = `users/${uid}/settings/timerState`;
+  const docRef = doc(db, 'users', uid, 'settings', 'timerState');
+
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      if (!snap.exists()) {
+        onState(null);
+        return;
+      }
+      const data = snap.data();
+      const closedAt =
+        typeof data.closedAt === 'number' && Number.isFinite(data.closedAt) && data.closedAt >= 0
+          ? data.closedAt
+          : null;
+      const stateUpdatedAt = safeNumber(
+        data.stateUpdatedAt,
+        0,
+        Number.MAX_SAFE_INTEGER,
+        0
+      );
+      onState({
+        bookClosed: Boolean(data.bookClosed),
+        closedAt,
+        stateUpdatedAt,
+      });
+    },
+    (error) => {
+      if (isOfflineLikeError(error)) {
+        onError(error);
+        return;
+      }
+      onError(error);
+      try {
+        handleFirestoreError(error, OperationType.GET, docPath);
+      } catch {
+        // Logged with context
+      }
+    }
+  );
+}
+
+export async function pushTimerStateToCloud(
+  uid: string,
+  state: {bookClosed: boolean; closedAt: number | null; stateUpdatedAt: number},
+  existsRemotely: boolean
+): Promise<void> {
+  const docPath = `users/${uid}/settings/timerState`;
+  const docRef = doc(db, 'users', uid, 'settings', 'timerState');
+  const payload = {
+    bookClosed: Boolean(state.bookClosed),
+    closedAt:
+      typeof state.closedAt === 'number' && Number.isFinite(state.closedAt) && state.closedAt >= 0
+        ? Math.floor(state.closedAt)
+        : null,
+    stateUpdatedAt: Math.max(0, Math.floor(state.stateUpdatedAt)),
+    cloudUpdatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (existsRemotely) {
+      await updateDoc(docRef, payload);
+    } else {
+      await setDoc(docRef, {
+        ownerId: uid,
+        ...payload,
+      });
+    }
+  } catch (error) {
+    if (isOfflineLikeError(error)) throw error;
+    if (
+      error instanceof Error &&
+      (error.message.includes('No document to update') || error.message.includes('not-found'))
+    ) {
+      await setDoc(docRef, {
+        ownerId: uid,
+        ...payload,
+      });
+      return;
+    }
+    handleFirestoreError(
+      error,
+      existsRemotely ? OperationType.UPDATE : OperationType.CREATE,
+      docPath
+    );
+  }
+}
