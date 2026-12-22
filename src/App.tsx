@@ -3,8 +3,10 @@ import {
   ChevronLeft,
   ChevronRight,
   List,
+  Lock,
   Plus,
   Search,
+  Shield,
   X,
 } from 'lucide-react';
 import {
@@ -18,17 +20,22 @@ import {
 import {A4LinedPage} from './components/A4LinedPage';
 import {AccountMenu} from './components/AccountMenu';
 import {PageIndexDrawer} from './components/PageIndexDrawer';
+import {PasscodeGateScreen} from './components/PasscodeGateScreen';
+import {PasscodeSettingsModal} from './components/PasscodeSettingsModal';
 import {PracticeTimerBar} from './components/PracticeTimerBar';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {SearchModal} from './components/SearchModal';
 import {SessionHistoryModal} from './components/SessionHistoryModal';
 import {
   deletePageById,
+  LOCAL_DB_SCOPE,
   loadAllPages,
   loadMeta,
+  migrateOwnedLegacyDataOnce,
   requestPersistentStorage,
   saveMeta,
   savePages,
+  type DbScope,
 } from './db/notebookDb';
 import {
   auth,
@@ -45,6 +52,7 @@ import {
   subscribeToCloudPages,
 } from './firebase/syncService';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
+import {usePasscodeGate} from './hooks/usePasscodeGate';
 import {usePracticeTimer} from './hooks/usePracticeTimer';
 import {
   A4_WIDTH_PX,
@@ -83,22 +91,41 @@ export default function App() {
   const [isIndexOpen, setIsIndexOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isPasscodeSettingsOpen, setIsPasscodeSettingsOpen] = useState(false);
   const [jumpInput, setJumpInput] = useState('1');
   const [turnDirection, setTurnDirection] = useState<'next' | 'prev' | null>(null);
   const [pendingCaretOffset, setPendingCaretOffset] = useState<number | null>(null);
 
-  const timer = usePracticeTimer({user, authReady, isOnline});
+  const shiftTimerAfterLockRef = useRef<(ms: number) => void>(() => {});
+  const gate = usePasscodeGate({
+    isOnline,
+    onUnlockAfterLock: (ms) => shiftTimerAfterLockRef.current(ms),
+  });
+
+  const timer = usePracticeTimer({
+    user,
+    authReady,
+    isOnline,
+    isLocked: !gate.isUnlocked,
+  });
+  shiftTimerAfterLockRef.current = timer.shiftActiveTimerAfterLock;
 
   const [pageScale, setPageScale] = useState<number>(1);
   const deskRef = useRef<HTMLDivElement | null>(null);
 
+  const dbScope: DbScope = user?.uid ?? LOCAL_DB_SCOPE;
+  const activeScopeRef = useRef<DbScope | null>(null);
+  const loadTokenRef = useRef<number>(0);
+
   const pagesRef = useRef<NotebookPage[]>([]);
   pagesRef.current = pages;
+  const activePageIdRef = useRef<string>(activePageId);
+  activePageIdRef.current = activePageId;
 
-  const dirtyLocalRef = useRef<Map<string, NotebookPage>>(new Map());
+  const dirtyLocalRef = useRef<Map<string, {scope: DbScope; page: NotebookPage}>>(new Map());
   const localSaveTimerRef = useRef<number | null>(null);
   const cloudSyncTimerRef = useRef<number | null>(null);
-  const cloudSyncInFlightRef = useRef(false);
+  const cloudSyncInFlightTokenRef = useRef<number | null>(null);
   const initialCloudSyncDoneRef = useRef(false);
   const knownRemoteVersionsRef = useRef<Map<string, number>>(new Map());
 
@@ -151,8 +178,6 @@ export default function App() {
       if (nextUser) {
         void testConnection();
       } else {
-        initialCloudSyncDoneRef.current = false;
-        knownRemoteVersionsRef.current.clear();
         setCloudSyncState('signed-out');
       }
     });
@@ -165,7 +190,7 @@ export default function App() {
     setPages(nextList);
   }, []);
 
-  // Flush local IndexedDB writes immediately
+  // Flush local IndexedDB writes strictly into each page's originating account/local DB
   const flushLocalSaves = useCallback(async () => {
     if (localSaveTimerRef.current !== null) {
       window.clearTimeout(localSaveTimerRef.current);
@@ -173,27 +198,64 @@ export default function App() {
     }
     if (dirtyLocalRef.current.size === 0) return;
 
-    const batch = Array.from(dirtyLocalRef.current.values());
+    const entries = Array.from(dirtyLocalRef.current.entries());
     dirtyLocalRef.current.clear();
 
+    const byScope = new Map<DbScope, Array<[string, NotebookPage]>>();
+    for (const [key, entry] of entries) {
+      const list = byScope.get(entry.scope) ?? [];
+      list.push([key, entry.page]);
+      byScope.set(entry.scope, list);
+    }
+
+    const activeToken = loadTokenRef.current;
+    const activeScopeNow = activeScopeRef.current;
+    let hadActiveScopeError = false;
+
     try {
-      setSaveState('saving');
-      await savePages(batch);
-      setSaveState('saved');
-    } catch (err) {
-      for (const page of batch) {
-        if (!dirtyLocalRef.current.has(page.id)) {
-          dirtyLocalRef.current.set(page.id, page);
+      if (activeScopeNow && byScope.has(activeScopeNow)) {
+        setSaveState('saving');
+      }
+
+      for (const [entryScope, items] of byScope.entries()) {
+        try {
+          await savePages(
+            items.map(([, page]) => page),
+            entryScope
+          );
+        } catch (err) {
+          for (const [key, page] of items) {
+            if (!dirtyLocalRef.current.has(key)) {
+              dirtyLocalRef.current.set(key, {scope: entryScope, page});
+            }
+          }
+          if (entryScope === activeScopeRef.current) {
+            hadActiveScopeError = true;
+            setSaveState('error');
+            setNotice({
+              tone: 'error',
+              message:
+                err instanceof Error
+                  ? `Could not save on this device: ${err.message}`
+                  : 'Could not save on this device.',
+            });
+          }
         }
       }
-      setSaveState('error');
-      setNotice({
-        tone: 'error',
-        message:
-          err instanceof Error
-            ? `Could not save on this device: ${err.message}`
-            : 'Could not save on this device.',
-      });
+
+      if (
+        !hadActiveScopeError &&
+        loadTokenRef.current === activeToken &&
+        activeScopeRef.current === activeScopeNow &&
+        activeScopeNow !== null &&
+        byScope.has(activeScopeNow)
+      ) {
+        setSaveState('saved');
+      }
+    } catch {
+      if (loadTokenRef.current === activeToken && activeScopeRef.current !== null) {
+        setSaveState('error');
+      }
     }
   }, []);
 
@@ -205,12 +267,17 @@ export default function App() {
     }
 
     const currentUser = userRef.current;
-    if (!currentUser) {
+    const targetUid = currentUser?.uid;
+    const token = loadTokenRef.current;
+    if (!currentUser || !targetUid) {
       setCloudSyncState('signed-out');
       return;
     }
+    if (activeScopeRef.current !== targetUid) return;
 
-    const dirtyPages = pagesRef.current.filter((p) => p.syncDirty);
+    const dirtyPages = pagesRef.current.filter(
+      (p) => p.syncDirty && (!p.ownerId || p.ownerId === targetUid)
+    );
     if (dirtyPages.length === 0) {
       setCloudSyncState('synced');
       return;
@@ -221,16 +288,33 @@ export default function App() {
       return;
     }
 
-    if (cloudSyncInFlightRef.current) return;
-    cloudSyncInFlightRef.current = true;
+    if (cloudSyncInFlightTokenRef.current === token) return;
+    cloudSyncInFlightTokenRef.current = token;
     setCloudSyncState('syncing');
 
     try {
       const result = await pushDirtyPagesToCloud(
-        currentUser.uid,
+        targetUid,
         dirtyPages,
         knownRemoteVersionsRef.current
       );
+
+      // If user signed out or switched accounts mid-upload, persist results ONLY to targetUid's DB
+      if (
+        loadTokenRef.current !== token ||
+        userRef.current?.uid !== targetUid ||
+        activeScopeRef.current !== targetUid
+      ) {
+        const toSaveOldScope = [
+          ...result.syncedPages,
+          ...result.remoteReplacements,
+          ...result.conflictCopies,
+        ];
+        if (toSaveOldScope.length > 0) {
+          await savePages(toSaveOldScope, targetUid);
+        }
+        return;
+      }
 
       // Reconcile uploaded results carefully without clobbering newer edits made during upload
       const updatedMap = new Map(pagesRef.current.map((p) => [p.id, p]));
@@ -268,7 +352,7 @@ export default function App() {
       commitPages(nextList);
 
       if (toPersistLocally.length > 0) {
-        await savePages(toPersistLocally);
+        await savePages(toPersistLocally, targetUid);
       }
 
       if (result.conflictCopies.length > 0) {
@@ -282,21 +366,26 @@ export default function App() {
       const stillDirty = nextList.some((p) => p.syncDirty);
       setCloudSyncState(stillDirty ? 'unsynced' : 'synced');
     } catch (error) {
-      setCloudSyncState('unsynced');
-      if (!isOfflineLikeError(error)) {
-        setNotice({
-          tone: 'error',
-          message: 'Could not sync online yet. Your pages remain saved on this device.',
-        });
+      if (loadTokenRef.current === token && activeScopeRef.current === targetUid) {
+        setCloudSyncState('unsynced');
+        if (!isOfflineLikeError(error)) {
+          setNotice({
+            tone: 'error',
+            message: 'Could not sync online yet. Your pages remain saved on this device.',
+          });
+        }
       }
     } finally {
-      cloudSyncInFlightRef.current = false;
+      if (cloudSyncInFlightTokenRef.current === token) {
+        cloudSyncInFlightTokenRef.current = null;
+      }
     }
   }, [commitPages]);
 
   const scheduleCloudSync = useCallback(
     (delayMs = CLOUD_SYNC_DEBOUNCE_MS) => {
-      if (!userRef.current) return;
+      const targetUid = userRef.current?.uid;
+      if (!targetUid || activeScopeRef.current !== targetUid) return;
       setCloudSyncState('unsynced');
       if (cloudSyncTimerRef.current !== null) {
         window.clearTimeout(cloudSyncTimerRef.current);
@@ -309,9 +398,14 @@ export default function App() {
   );
 
   const scheduleLocalSave = useCallback(
-    (changed: NotebookPage[], triggerCloud = true) => {
+    (changed: NotebookPage[], triggerCloud = true, explicitScope?: DbScope) => {
+      const targetScope = explicitScope ?? activeScopeRef.current;
+      if (!targetScope) return;
       for (const page of changed) {
-        dirtyLocalRef.current.set(page.id, page);
+        dirtyLocalRef.current.set(`${targetScope}::${page.id}`, {
+          scope: targetScope,
+          page,
+        });
       }
       setSaveState('saving');
       if (localSaveTimerRef.current !== null) {
@@ -321,34 +415,75 @@ export default function App() {
         void flushLocalSaves();
       }, LOCAL_SAVE_DEBOUNCE_MS);
 
-      if (triggerCloud && userRef.current) {
+      if (triggerCloud && userRef.current?.uid === targetScope) {
         scheduleCloudSync(CLOUD_SYNC_DEBOUNCE_MS);
       }
     },
     [flushLocalSaves, scheduleCloudSync]
   );
 
-  // Initial load from IndexedDB (preserves all existing Step 1 pages)
+  // Load pages strictly from the active account's isolated DB (only once passcode gate is unlocked)
   useEffect(() => {
+    if (!authReady || !gate.isUnlocked) return;
+
     let cancelled = false;
+    loadTokenRef.current += 1;
+    const token = loadTokenRef.current;
+    const targetScope = dbScope;
+
+    if (cloudSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = null;
+    }
+
+    // Flush any pending saves belonging to the previous scope into that previous scope's DB
+    if (dirtyLocalRef.current.size > 0) {
+      void flushLocalSaves();
+    }
+
+    // Immediately clear previous account's UI state so it is never visible during switch/sign-out
+    activeScopeRef.current = null;
+    setLocalLoaded(false);
+    setSaveState('loading');
+    commitPages([]);
+    setActivePageId('');
+    setNotice(null);
+    setTurnDirection(null);
+    setPendingCaretOffset(null);
+    initialCloudSyncDoneRef.current = false;
+    knownRemoteVersionsRef.current.clear();
+    cloudSyncInFlightTokenRef.current = null;
+    setCloudSyncState(
+      targetScope === LOCAL_DB_SCOPE
+        ? 'signed-out'
+        : onlineRef.current
+          ? 'syncing'
+          : 'unsynced'
+    );
 
     async function init() {
       try {
         void requestPersistentStorage();
+        if (targetScope !== LOCAL_DB_SCOPE) {
+          await migrateOwnedLegacyDataOnce(targetScope);
+        }
+        if (cancelled || loadTokenRef.current !== token) return;
+
         const [loadedRaw, lastActiveId] = await Promise.all([
-          loadAllPages(),
-          loadMeta(LAST_PAGE_META_KEY),
+          loadAllPages(targetScope),
+          loadMeta(LAST_PAGE_META_KEY, targetScope),
         ]);
 
-        if (cancelled) return;
+        if (cancelled || loadTokenRef.current !== token) return;
 
         const loaded = loadedRaw.map(normalizeLocalPage);
 
         if (loaded.length === 0) {
-          const firstPage = createBlankPage(0);
-          await savePages([firstPage]);
-          await saveMeta(LAST_PAGE_META_KEY, firstPage.id);
-          if (cancelled) return;
+          const ownerId = targetScope !== LOCAL_DB_SCOPE ? targetScope : undefined;
+          const firstPage = createBlankPage(0, ownerId);
+          await savePages([firstPage], targetScope);
+          await saveMeta(LAST_PAGE_META_KEY, firstPage.id, targetScope);
+          if (cancelled || loadTokenRef.current !== token) return;
           commitPages([firstPage]);
           setActivePageId(firstPage.id);
           setSaveState('saved');
@@ -359,11 +494,14 @@ export default function App() {
           setActivePageId(found?.id ?? firstActive?.id ?? loaded[0].id);
           setSaveState('saved');
         }
+        activeScopeRef.current = targetScope;
       } catch (err) {
-        if (cancelled) return;
-        const fallback = createBlankPage(0);
+        if (cancelled || loadTokenRef.current !== token) return;
+        const ownerId = targetScope !== LOCAL_DB_SCOPE ? targetScope : undefined;
+        const fallback = createBlankPage(0, ownerId);
         commitPages([fallback]);
         setActivePageId(fallback.id);
+        activeScopeRef.current = targetScope;
         setSaveState('error');
         setNotice({
           tone: 'error',
@@ -373,7 +511,7 @@ export default function App() {
               : 'Device storage is unavailable right now.',
         });
       } finally {
-        if (!cancelled) {
+        if (!cancelled && loadTokenRef.current === token) {
           setLocalLoaded(true);
         }
       }
@@ -384,19 +522,38 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [commitPages]);
+  }, [authReady, gate.isUnlocked, dbScope, commitPages, flushLocalSaves]);
 
-  // Live Firestore sync listener gated strictly on auth readiness + signed-in user + local DB ready
+  // Live Firestore sync listener gated strictly on auth readiness + unlocked gate + signed-in user + account DB ready
   useEffect(() => {
-    if (!authReady || !user || !localLoaded) return;
+    if (
+      !authReady ||
+      !gate.isUnlocked ||
+      !user ||
+      !localLoaded ||
+      activeScopeRef.current !== user.uid
+    ) {
+      return;
+    }
 
+    let cancelled = false;
     const uid = user.uid;
+    const token = loadTokenRef.current;
     initialCloudSyncDoneRef.current = false;
-    setCloudSyncState(isOnline ? 'syncing' : 'unsynced');
+    setCloudSyncState(onlineRef.current ? 'syncing' : 'unsynced');
+
+    const isStillActive = () =>
+      !cancelled &&
+      loadTokenRef.current === token &&
+      userRef.current?.uid === uid &&
+      activeScopeRef.current === uid;
 
     const unsubscribe = subscribeToCloudPages(
       uid,
-      (remotePages) => {
+      (remotePagesRaw) => {
+        if (!isStillActive()) return;
+        const remotePages = remotePagesRaw.filter((r) => !r.ownerId || r.ownerId === uid);
+
         const wasFirstSync = !initialCloudSyncDoneRef.current;
         initialCloudSyncDoneRef.current = true;
 
@@ -407,7 +564,7 @@ export default function App() {
         }
         knownRemoteVersionsRef.current = nextKnownVersions;
 
-        const localList = pagesRef.current;
+        const localList = pagesRef.current.filter((l) => !l.ownerId || l.ownerId === uid);
         const localById = new Map(localList.map((p) => [p.id, p]));
         const remoteById = new Map(remotePages.map((r) => [r.id, r]));
 
@@ -449,7 +606,7 @@ export default function App() {
           }
         }
 
-        // 2. Keep local-only pages (Step 1 pages or offline pages not yet uploaded)
+        // 2. Keep account-local pages not yet uploaded
         const hasRemoteActive = remotePages.some((r) => !r.deletedAt);
         const onlyEmptyStarterLocal =
           wasFirstSync &&
@@ -464,10 +621,9 @@ export default function App() {
             toDeleteLocalIds.push(local.id);
             continue;
           }
-          // Existing local page (e.g., from Step 1) — preserve and mark for upload
           const prepared: NotebookPage = local.syncDirty
             ? local
-            : {...local, syncDirty: true};
+            : {...local, ownerId: uid, syncDirty: true};
           mergedMap.set(prepared.id, prepared);
           if (!local.syncDirty) toSaveLocal.push(prepared);
         }
@@ -482,16 +638,16 @@ export default function App() {
         const mergedActive = mergedList.filter((p) => !p.deletedAt);
         if (
           mergedActive.length > 0 &&
-          !mergedActive.some((p) => p.id === activePageId)
+          !mergedActive.some((p) => p.id === activePageIdRef.current)
         ) {
           setActivePageId(mergedActive[0].id);
         }
 
         if (toSaveLocal.length > 0) {
-          void savePages(toSaveLocal).catch(() => {});
+          void savePages(toSaveLocal, uid).catch(() => {});
         }
         for (const id of toDeleteLocalIds) {
-          void deletePageById(id).catch(() => {});
+          void deletePageById(id, uid).catch(() => {});
         }
 
         if (createdConflictId) {
@@ -513,6 +669,7 @@ export default function App() {
         }
       },
       (error) => {
+        if (!isStillActive()) return;
         setCloudSyncState('unsynced');
         if (!isOfflineLikeError(error)) {
           setNotice({
@@ -524,19 +681,23 @@ export default function App() {
     );
 
     return () => {
+      cancelled = true;
       unsubscribe();
     };
-    // Intentionally omit activePageId/isOnline to avoid tearing down listener on page turn
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authReady, user?.uid, localLoaded, commitPages, scheduleCloudSync]);
+  }, [authReady, gate.isUnlocked, user, localLoaded, commitPages, scheduleCloudSync]);
 
   // Auto-sync when connectivity returns
   useEffect(() => {
-    if (isOnline && user && initialCloudSyncDoneRef.current) {
+    if (
+      isOnline &&
+      user &&
+      activeScopeRef.current === user.uid &&
+      initialCloudSyncDoneRef.current
+    ) {
       if (pagesRef.current.some((p) => p.syncDirty)) {
         void flushCloudSync();
       }
-    } else if (!isOnline && user) {
+    } else if (!isOnline && user && activeScopeRef.current === user.uid) {
       setCloudSyncState('unsynced');
     }
   }, [isOnline, user, flushCloudSync]);
@@ -575,11 +736,13 @@ export default function App() {
     setJumpInput(String(activeIndex + 1));
   }, [activeIndex]);
 
-  // Remember last active page in IndexedDB
+  // Remember last active page strictly inside the current account's (or local) DB
   useEffect(() => {
-    if (!activePageId || saveState === 'loading') return;
-    void saveMeta(LAST_PAGE_META_KEY, activePageId).catch(() => {});
-  }, [activePageId, saveState]);
+    const targetScope = activeScopeRef.current;
+    if (!localLoaded || !targetScope || !activePageId || saveState === 'loading') return;
+    if (!pagesRef.current.some((p) => p.id === activePageId)) return;
+    void saveMeta(LAST_PAGE_META_KEY, activePageId, targetScope).catch(() => {});
+  }, [activePageId, localLoaded, saveState]);
 
   const navigateToPageIndex = useCallback(
     (nextIdx: number, direction?: 'next' | 'prev') => {
@@ -607,15 +770,18 @@ export default function App() {
   );
 
   const handleAddPage = useCallback(() => {
+    const targetScope = activeScopeRef.current;
+    if (!targetScope) return;
+    const ownerId = targetScope !== LOCAL_DB_SCOPE ? targetScope : undefined;
     const currentAll = pagesRef.current;
     const currentActive = currentAll.filter((p) => !p.deletedAt);
-    const newPage = createBlankPage(currentActive.length);
+    const newPage = createBlankPage(currentActive.length, ownerId);
     const updated = [...currentAll, newPage];
     commitPages(updated);
     setTurnDirection('next');
     setActivePageId(newPage.id);
     setPendingCaretOffset(0);
-    scheduleLocalSave([newPage], true);
+    scheduleLocalSave([newPage], true, targetScope);
     void flushLocalSaves();
     deskRef.current?.scrollTo({top: 0, behavior: 'auto'});
   }, [commitPages, flushLocalSaves, scheduleLocalSave]);
@@ -623,6 +789,8 @@ export default function App() {
   // Soft delete: move page to Trash so it can be restored
   const handleTrashPage = useCallback(
     (pageId: string) => {
+      const targetScope = activeScopeRef.current;
+      if (!targetScope) return;
       const currentAll = pagesRef.current;
       const target = currentAll.find((p) => p.id === pageId && !p.deletedAt);
       if (!target) return;
@@ -644,7 +812,8 @@ export default function App() {
       const nextActiveList: NotebookPage[] = [];
 
       if (remainingActive.length === 0) {
-        const fresh = createBlankPage(0);
+        const ownerId = targetScope !== LOCAL_DB_SCOPE ? targetScope : undefined;
+        const fresh = createBlankPage(0, ownerId);
         nextActiveList.push(fresh);
         changed.push(fresh);
       } else {
@@ -711,11 +880,19 @@ export default function App() {
     [commitPages, flushLocalSaves, scheduleLocalSave]
   );
 
-  // Permanently delete a page from Trash (IndexedDB + Firestore)
+  // Permanently delete a page from Trash (scoped IndexedDB + Firestore)
   const handleDeleteForever = useCallback(
     async (pageId: string) => {
+      const targetScope = activeScopeRef.current;
+      if (!targetScope) return;
       const currentUser = userRef.current;
-      if (currentUser && !onlineRef.current && knownRemoteVersionsRef.current.has(pageId)) {
+      const targetUid = currentUser?.uid;
+      if (
+        targetUid &&
+        targetScope === targetUid &&
+        !onlineRef.current &&
+        knownRemoteVersionsRef.current.has(pageId)
+      ) {
         setNotice({
           tone: 'error',
           message: 'Connect to the internet to delete synced pages permanently.',
@@ -723,21 +900,30 @@ export default function App() {
         return;
       }
 
-      dirtyLocalRef.current.delete(pageId);
+      const token = loadTokenRef.current;
+      dirtyLocalRef.current.delete(`${targetScope}::${pageId}`);
       const nextAll = pagesRef.current.filter((p) => p.id !== pageId);
       commitPages(nextAll);
 
       try {
-        await deletePageById(pageId);
-        if (currentUser && knownRemoteVersionsRef.current.has(pageId)) {
-          await permanentlyDeleteCloudPage(currentUser.uid, pageId);
-          knownRemoteVersionsRef.current.delete(pageId);
+        await deletePageById(pageId, targetScope);
+        if (
+          targetUid &&
+          targetScope === targetUid &&
+          knownRemoteVersionsRef.current.has(pageId)
+        ) {
+          await permanentlyDeleteCloudPage(targetUid, pageId);
+          if (loadTokenRef.current === token) {
+            knownRemoteVersionsRef.current.delete(pageId);
+          }
         }
       } catch {
-        setNotice({
-          tone: 'error',
-          message: 'Could not delete from the cloud right now. Try again when online.',
-        });
+        if (loadTokenRef.current === token) {
+          setNotice({
+            tone: 'error',
+            message: 'Could not delete from the cloud right now. Try again when online.',
+          });
+        }
       }
     },
     [commitPages]
@@ -846,6 +1032,8 @@ export default function App() {
   };
 
   const handleSignIn = async () => {
+    await flushLocalSaves();
+    timer.flushLocalTimerState();
     try {
       await signInWithPopup(auth, googleProvider);
       setNotice(null);
@@ -869,6 +1057,7 @@ export default function App() {
 
   const handleSignOut = async () => {
     await flushLocalSaves();
+    timer.flushLocalTimerState();
     if (cloudSyncTimerRef.current !== null) {
       window.clearTimeout(cloudSyncTimerRef.current);
       cloudSyncTimerRef.current = null;
@@ -876,8 +1065,36 @@ export default function App() {
     await signOut(auth);
   };
 
+  const handleLockNow = useCallback(async () => {
+    await flushLocalSaves();
+    timer.flushLocalTimerState();
+    setIsIndexOpen(false);
+    setIsSearchOpen(false);
+    setIsHistoryOpen(false);
+    setIsPasscodeSettingsOpen(false);
+    gate.lockNow();
+  }, [flushLocalSaves, gate, timer]);
+
+  const handleSignInForOwnerGate = useCallback(async (): Promise<User | null> => {
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      return cred.user;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const handleSignOutWrongOwner = useCallback(async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore sign-out errors
+    }
+  }, []);
+
   // Global keyboard shortcuts: Ctrl/Cmd+K search, Alt+Arrow turn pages, Alt+N new page
   useEffect(() => {
+    if (!gate.isUnlocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -901,7 +1118,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeIndex, handleAddPage, navigateToPageIndex]);
+  }, [activeIndex, gate.isUnlocked, handleAddPage, navigateToPageIndex]);
 
   const previousPageNumber = useMemo(() => {
     if (!activePage || !activePage.continuedFromPageId) return null;
@@ -932,6 +1149,31 @@ export default function App() {
 
   const canGoPrev = activeIndex > 0;
   const canGoNext = activeIndex < activePages.length - 1;
+
+  // Hard gate: nothing from the notebook (including regular sign-in) is mounted or printable while locked
+  if (!gate.isUnlocked) {
+    return (
+      <div data-passcode-locked="true" className="h-full w-full">
+        <PasscodeGateScreen
+          status={gate.status}
+          config={gate.config}
+          user={user}
+          authReady={authReady}
+          rememberChoice={gate.rememberChoice}
+          lockoutRemainingSec={gate.lockoutRemainingSec}
+          busy={gate.busy}
+          onRetryLoad={() => void gate.retryLoad()}
+          onUnlock={gate.unlock}
+          onSetup={(pass, confirm, choice) => gate.setupPasscode(user, pass, confirm, choice)}
+          onResetAsOwner={(pass, confirm, choice) =>
+            gate.resetPasscodeAsOwner(user, pass, confirm, choice)
+          }
+          onSignInForOwner={handleSignInForOwnerGate}
+          onSignOutWrongOwner={handleSignOutWrongOwner}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full flex-col bg-[#e6eaef] text-slate-900">
@@ -1015,6 +1257,27 @@ export default function App() {
           </button>
 
           <PWAInstallButton />
+
+          <button
+            type="button"
+            onClick={() => setIsPasscodeSettingsOpen(true)}
+            aria-label="Passcode lock settings"
+            title="Passcode lock settings"
+            className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] shrink-0 cursor-pointer"
+          >
+            <Shield className="h-4 w-4" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleLockNow()}
+            aria-label="Lock now"
+            title="Lock now"
+            className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer lg:px-2.5"
+          >
+            <Lock className="h-4 w-4" aria-hidden="true" />
+            <span className="hidden xl:inline">Lock now</span>
+          </button>
 
           <AccountMenu
             user={user}
@@ -1220,6 +1483,21 @@ export default function App() {
         sessions={timer.sessions}
         onClose={() => setIsHistoryOpen(false)}
         onDeleteSession={(id) => void timer.deleteSession(id)}
+      />
+
+      <PasscodeSettingsModal
+        isOpen={isPasscodeSettingsOpen}
+        user={user}
+        config={gate.config}
+        rememberChoice={gate.rememberChoice}
+        lockoutRemainingSec={gate.lockoutRemainingSec}
+        busy={gate.busy}
+        onClose={() => setIsPasscodeSettingsOpen(false)}
+        onRememberChange={gate.setRememberChoice}
+        onLockNow={() => void handleLockNow()}
+        onChangePasscode={(cur, next, confirm) =>
+          gate.changePasscode(user, cur, next, confirm)
+        }
       />
     </div>
   );

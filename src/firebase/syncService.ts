@@ -258,6 +258,8 @@ export async function pushDirtyPagesToCloud(
   for (const rawPage of dirtyPages) {
     const page = normalizeLocalPage(rawPage);
     if (!PAGE_LIMITS.idPattern.test(page.id)) continue;
+    // Strict account isolation guard: never upload another account's page.
+    if (page.ownerId && page.ownerId !== uid) continue;
 
     const docPath = `users/${uid}/pages/${page.id}`;
     const docRef = doc(db, 'users', uid, 'pages', page.id);

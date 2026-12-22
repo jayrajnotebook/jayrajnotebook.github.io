@@ -255,6 +255,66 @@
         "stateUpdatedAt",
         "cloudUpdatedAt"
       ]
+    },
+    "PasscodeGate": {
+      "title": "PasscodeGate",
+      "description": "Shared site passcode verifier stored as a salted slow PBKDF2-SHA256 hash. Readable by any visitor to check the gate before sign-in, writable strictly by the first signed-in owner UID.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the first signed-in verified user who configured the passcode."
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": ["PBKDF2-SHA256"],
+          "description": "Key derivation algorithm used to hash the passcode."
+        },
+        "iterations": {
+          "type": "number",
+          "description": "PBKDF2 iteration count (100000 to 1000000)."
+        },
+        "salt": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9+/=]+$",
+          "description": "Base64-encoded random cryptographic salt."
+        },
+        "hash": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9+/=]+$",
+          "description": "Base64-encoded derived PBKDF2-SHA256 hash."
+        },
+        "version": {
+          "type": "number",
+          "description": "Monotonic integer version incremented on every passcode change."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Client epoch ms timestamp when the passcode was set or updated."
+        },
+        "cloudUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned Firestore last-updated timestamp (request.time)."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "algorithm",
+        "iterations",
+        "salt",
+        "hash",
+        "version",
+        "updatedAt",
+        "cloudUpdatedAt"
+      ]
     }
   },
   "firestore": {
@@ -275,6 +335,12 @@
         "$ref": "#/entities/TimerSyncState"
       },
       "description": "Private per-user settings document (timerState) storing synced book closed/open state."
+    },
+    "/appConfig/{configId}": {
+      "schema": {
+        "$ref": "#/entities/PasscodeGate"
+      },
+      "description": "Single public-read document (passcodeGate) holding the salted PBKDF2 hash and ownerUid for the site passcode gate."
     }
   }
 }

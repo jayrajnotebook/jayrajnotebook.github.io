@@ -198,6 +198,7 @@ export function cascadePageOverflow(
       const meta = getNowPageMeta();
       const newPage: NotebookPage = {
         id: generatePageId(),
+        ownerId: updatedCurrent.ownerId,
         order: 0, // recomputed below
         heading: updatedCurrent.heading,
         subheading: updatedCurrent.subheading,
@@ -252,11 +253,12 @@ export function cascadePageOverflow(
   };
 }
 
-export function createBlankPage(order: number): NotebookPage {
+export function createBlankPage(order: number, ownerId?: string): NotebookPage {
   const {date, day, time} = getNowPageMeta();
   const now = Date.now();
   return {
     id: generatePageId(),
+    ...(ownerId ? {ownerId} : {}),
     order,
     heading: '',
     subheading: '',

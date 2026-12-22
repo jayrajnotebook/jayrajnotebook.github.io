@@ -2,10 +2,13 @@ import type {User} from 'firebase/auth';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   deleteSessionById,
+  LOCAL_DB_SCOPE,
   loadAllSessions,
   loadMeta,
+  migrateOwnedLegacyDataOnce,
   saveMeta,
   saveSessions,
+  type DbScope,
 } from '../db/notebookDb';
 import {isOfflineLikeError} from '../firebase/config';
 import {
@@ -45,6 +48,21 @@ function safeParseJson<T>(raw: string | null): T | null {
   }
 }
 
+function ownerIdForScope(scope: DbScope): string | undefined {
+  return scope !== LOCAL_DB_SCOPE ? scope : undefined;
+}
+
+function stampSessionOwner(session: PracticeSession, scope: DbScope): PracticeSession {
+  const ownerId = ownerIdForScope(scope);
+  if (!ownerId) {
+    if (!session.ownerId) return session;
+    const copy = {...session};
+    delete copy.ownerId;
+    return copy;
+  }
+  return session.ownerId === ownerId ? session : {...session, ownerId};
+}
+
 const DEFAULT_BOOK_STATE: BookClosedState = {
   bookClosed: false,
   closedAt: null,
@@ -56,13 +74,20 @@ interface UsePracticeTimerOptions {
   user: User | null;
   authReady: boolean;
   isOnline: boolean;
+  isLocked?: boolean;
 }
 
 export function usePracticeTimer({
   user,
   authReady,
   isOnline,
+  isLocked = false,
 }: UsePracticeTimerOptions) {
+  const scope: DbScope = user?.uid ?? LOCAL_DB_SCOPE;
+  const isLockedRef = useRef<boolean>(isLocked);
+  isLockedRef.current = isLocked;
+  const pendingLockShiftMsRef = useRef<number>(0);
+
   const [loaded, setLoaded] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pauseLimitMinutes, setPauseLimitState] = useState<PauseLimitMinutes>(2);
@@ -71,6 +96,9 @@ export function usePracticeTimer({
   const [bookState, setBookState] = useState<BookClosedState>(DEFAULT_BOOK_STATE);
   const [sessions, setSessions] = useState<PracticeSession[]>([]);
   const [sessionSyncError, setSessionSyncError] = useState(false);
+
+  const activeScopeRef = useRef<DbScope | null>(null);
+  const loadTokenRef = useRef<number>(0);
 
   const deviceIdRef = useRef<string>('');
   const activeTimerRef = useRef<ActiveTimerState | null>(null);
@@ -90,21 +118,71 @@ export function usePracticeTimer({
   const remoteTimerStateExistsRef = useRef<boolean>(false);
   const initialCloudSessionsLoadedRef = useRef(false);
   const initialCloudTimerStateLoadedRef = useRef(false);
-  const syncInFlightRef = useRef(false);
+  const syncInFlightTokenRef = useRef<number | null>(null);
   const syncTimerRef = useRef<number | null>(null);
   const lastActivePersistRef = useRef<number>(0);
 
-  const persistActiveTimer = useCallback((state: ActiveTimerState | null) => {
-    void saveMeta(META_ACTIVE_TIMER, state ? JSON.stringify(state) : '').catch(() => {});
-  }, []);
+  const persistActiveTimer = useCallback(
+    (state: ActiveTimerState | null, targetScope: DbScope | null = activeScopeRef.current) => {
+      if (!targetScope) return;
+      void saveMeta(META_ACTIVE_TIMER, state ? JSON.stringify(state) : '', targetScope).catch(
+        () => {}
+      );
+    },
+    []
+  );
 
-  const persistBreakSummary = useCallback((summary: BreakSummary | null) => {
-    void saveMeta(META_BREAK_SUMMARY, summary ? JSON.stringify(summary) : '').catch(() => {});
-  }, []);
+  const persistBreakSummary = useCallback(
+    (summary: BreakSummary | null, targetScope: DbScope | null = activeScopeRef.current) => {
+      if (!targetScope) return;
+      void saveMeta(
+        META_BREAK_SUMMARY,
+        summary ? JSON.stringify(summary) : '',
+        targetScope
+      ).catch(() => {});
+    },
+    []
+  );
 
-  const persistBookState = useCallback((state: BookClosedState) => {
-    void saveMeta(META_BOOK_CLOSED, JSON.stringify(state)).catch(() => {});
-  }, []);
+  const persistBookState = useCallback(
+    (state: BookClosedState, targetScope: DbScope | null = activeScopeRef.current) => {
+      if (!targetScope) return;
+      void saveMeta(META_BOOK_CLOSED, JSON.stringify(state), targetScope).catch(() => {});
+    },
+    []
+  );
+
+  const flushLocalTimerState = useCallback(() => {
+    const targetScope = activeScopeRef.current;
+    if (!targetScope) return;
+    if (activeTimerRef.current) {
+      persistActiveTimer(activeTimerRef.current, targetScope);
+    }
+  }, [persistActiveTimer]);
+
+  const shiftActiveTimerAfterLock = useCallback(
+    (lockedDurationMs: number) => {
+      if (!Number.isFinite(lockedDurationMs) || lockedDurationMs <= 0) return;
+      const targetScope = activeScopeRef.current;
+      const current = activeTimerRef.current;
+      // While locked (or before DB finishes reloading), queue the shift so init() applies it atomically.
+      if (isLockedRef.current || !targetScope || !current) {
+        pendingLockShiftMsRef.current += lockedDurationMs;
+        return;
+      }
+      const shifted: ActiveTimerState = {
+        ...current,
+        startedAt: current.startedAt + lockedDurationMs,
+        lastActivityAt: current.lastActivityAt + lockedDurationMs,
+        lastConfirmedAt: current.lastConfirmedAt + lockedDurationMs,
+      };
+      activeTimerRef.current = shifted;
+      setActiveTimer(shifted);
+      persistActiveTimer(shifted, targetScope);
+      setNowMs(Date.now());
+    },
+    [persistActiveTimer]
+  );
 
   const flushSessionSync = useCallback(async () => {
     if (syncTimerRef.current !== null) {
@@ -112,33 +190,52 @@ export function usePracticeTimer({
       syncTimerRef.current = null;
     }
     const currentUser = userRef.current;
-    if (!currentUser || !onlineRef.current) return;
+    const targetUid = currentUser?.uid;
+    const token = loadTokenRef.current;
+    if (!currentUser || !targetUid || !onlineRef.current) return;
+    if (activeScopeRef.current !== targetUid) return;
 
-    if (syncInFlightRef.current) return;
-    syncInFlightRef.current = true;
+    if (syncInFlightTokenRef.current === token) return;
+    syncInFlightTokenRef.current = token;
     try {
-      // 1. Sync dirty practice sessions
+      // 1. Sync dirty practice sessions strictly belonging to targetUid
       if (initialCloudSessionsLoadedRef.current) {
-        const dirty = sessionsRef.current.filter((s) => s.syncDirty);
+        const dirty = sessionsRef.current.filter(
+          (s) => s.syncDirty && (!s.ownerId || s.ownerId === targetUid)
+        );
         if (dirty.length > 0) {
           const synced = await pushDirtySessionsToCloud(
-            currentUser.uid,
+            targetUid,
             dirty,
             knownRemoteSessionIdsRef.current
           );
-          const syncedById = new Map(synced.map((s) => [s.id, s]));
-          const nextList = sessionsRef.current.map((s) => syncedById.get(s.id) ?? s);
-          sessionsRef.current = nextList;
-          setSessions(nextList);
-          await saveSessions(synced);
+          if (synced.length > 0) {
+            await saveSessions(synced, targetUid);
+          }
+          if (
+            loadTokenRef.current === token &&
+            userRef.current?.uid === targetUid &&
+            activeScopeRef.current === targetUid
+          ) {
+            const syncedById = new Map(synced.map((s) => [s.id, s]));
+            const nextList = sessionsRef.current.map((s) => syncedById.get(s.id) ?? s);
+            sessionsRef.current = nextList;
+            setSessions(nextList);
+          }
         }
       }
 
-      // 2. Sync dirty Close book state
-      if (initialCloudTimerStateLoadedRef.current && bookStateRef.current.syncDirty) {
+      // 2. Sync dirty Close book state strictly for targetUid
+      if (
+        loadTokenRef.current === token &&
+        userRef.current?.uid === targetUid &&
+        activeScopeRef.current === targetUid &&
+        initialCloudTimerStateLoadedRef.current &&
+        bookStateRef.current.syncDirty
+      ) {
         const snapshot = bookStateRef.current;
         await pushTimerStateToCloud(
-          currentUser.uid,
+          targetUid,
           {
             bookClosed: snapshot.bookClosed,
             closedAt: snapshot.closedAt,
@@ -146,28 +243,43 @@ export function usePracticeTimer({
           },
           remoteTimerStateExistsRef.current
         );
-        remoteTimerStateExistsRef.current = true;
-        if (bookStateRef.current.stateUpdatedAt === snapshot.stateUpdatedAt) {
-          const clean: BookClosedState = {...snapshot, syncDirty: false};
-          bookStateRef.current = clean;
-          setBookState(clean);
-          persistBookState(clean);
+        const clean: BookClosedState = {...snapshot, syncDirty: false};
+        persistBookState(clean, targetUid);
+        if (
+          loadTokenRef.current === token &&
+          userRef.current?.uid === targetUid &&
+          activeScopeRef.current === targetUid
+        ) {
+          remoteTimerStateExistsRef.current = true;
+          if (bookStateRef.current.stateUpdatedAt === snapshot.stateUpdatedAt) {
+            bookStateRef.current = clean;
+            setBookState(clean);
+          }
         }
       }
 
-      setSessionSyncError(false);
+      if (loadTokenRef.current === token && activeScopeRef.current === targetUid) {
+        setSessionSyncError(false);
+      }
     } catch (error) {
-      if (!isOfflineLikeError(error)) {
+      if (
+        !isOfflineLikeError(error) &&
+        loadTokenRef.current === token &&
+        activeScopeRef.current === targetUid
+      ) {
         setSessionSyncError(true);
       }
     } finally {
-      syncInFlightRef.current = false;
+      if (syncInFlightTokenRef.current === token) {
+        syncInFlightTokenRef.current = null;
+      }
     }
   }, [persistBookState]);
 
   const scheduleSessionSync = useCallback(
     (delayMs = 1500) => {
-      if (!userRef.current) return;
+      const targetUid = userRef.current?.uid;
+      if (!targetUid || activeScopeRef.current !== targetUid) return;
       if (syncTimerRef.current !== null) {
         window.clearTimeout(syncTimerRef.current);
       }
@@ -179,19 +291,31 @@ export function usePracticeTimer({
   );
 
   const commitFinalizedSession = useCallback(
-    (session: PracticeSession, nextBreak: BreakSummary | null) => {
+    (
+      session: PracticeSession,
+      nextBreak: BreakSummary | null,
+      explicitScope?: DbScope
+    ) => {
+      const targetScope = explicitScope ?? activeScopeRef.current;
+      if (!targetScope) return;
+      const ownedSession = stampSessionOwner(session, targetScope);
+
+      void saveSessions([ownedSession], targetScope).catch(() => {});
+      persistActiveTimer(null, targetScope);
+      persistBreakSummary(nextBreak, targetScope);
+
+      if (activeScopeRef.current !== targetScope) return;
+
       activeTimerRef.current = null;
       setActiveTimer(null);
-      persistActiveTimer(null);
-
       setBreakSummary(nextBreak);
-      persistBreakSummary(nextBreak);
 
-      const withoutDup = sessionsRef.current.filter((s) => s.id !== session.id);
-      const nextSessions = [session, ...withoutDup].sort((a, b) => b.startedAt - a.startedAt);
+      const withoutDup = sessionsRef.current.filter((s) => s.id !== ownedSession.id);
+      const nextSessions = [ownedSession, ...withoutDup].sort(
+        (a, b) => b.startedAt - a.startedAt
+      );
       sessionsRef.current = nextSessions;
       setSessions(nextSessions);
-      void saveSessions([session]).catch(() => {});
 
       scheduleSessionSync(1200);
     },
@@ -199,8 +323,9 @@ export function usePracticeTimer({
   );
 
   const setBookOpen = useCallback(
-    (now: number) => {
-      if (!bookStateRef.current.bookClosed) return;
+    (now: number, explicitScope?: DbScope) => {
+      const targetScope = explicitScope ?? activeScopeRef.current;
+      if (!targetScope || !bookStateRef.current.bookClosed) return;
       const reopened: BookClosedState = {
         bookClosed: false,
         closedAt: null,
@@ -209,46 +334,79 @@ export function usePracticeTimer({
       };
       bookStateRef.current = reopened;
       setBookState(reopened);
-      persistBookState(reopened);
+      persistBookState(reopened, targetScope);
       scheduleSessionSync(1000);
     },
     [persistBookState, scheduleSessionSync]
   );
 
-  // Load saved timer timestamps, closed state & history from IndexedDB on boot
+  // Load saved timer timestamps, closed state & history strictly from the active account's DB
   useEffect(() => {
+    if (!authReady || isLocked) return;
+
     let cancelled = false;
+    loadTokenRef.current += 1;
+    const token = loadTokenRef.current;
+    const targetScope = scope;
+
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+
+    // Immediately wipe previous account's in-memory timer state before loading new scope
+    activeScopeRef.current = null;
+    setLoaded(false);
+    sessionsRef.current = [];
+    setSessions([]);
+    activeTimerRef.current = null;
+    setActiveTimer(null);
+    setBreakSummary(null);
+    bookStateRef.current = DEFAULT_BOOK_STATE;
+    setBookState(DEFAULT_BOOK_STATE);
+    pauseLimitRef.current = 2;
+    setPauseLimitState(2);
+    deviceIdRef.current = '';
+    lastActivePersistRef.current = 0;
+    knownRemoteSessionIdsRef.current.clear();
+    remoteTimerStateExistsRef.current = false;
+    initialCloudSessionsLoadedRef.current = false;
+    initialCloudTimerStateLoadedRef.current = false;
+    syncInFlightTokenRef.current = null;
+    setSessionSyncError(false);
 
     async function init() {
       try {
+        if (targetScope !== LOCAL_DB_SCOPE) {
+          await migrateOwnedLegacyDataOnce(targetScope);
+        }
+        if (cancelled || loadTokenRef.current !== token) return;
+
         const [rawDevId, rawPause, rawActive, rawBreak, rawClosed, savedSessions] =
           await Promise.all([
-            loadMeta(META_DEVICE_ID),
-            loadMeta(META_PAUSE_LIMIT),
-            loadMeta(META_ACTIVE_TIMER),
-            loadMeta(META_BREAK_SUMMARY),
-            loadMeta(META_BOOK_CLOSED),
-            loadAllSessions(),
+            loadMeta(META_DEVICE_ID, targetScope),
+            loadMeta(META_PAUSE_LIMIT, targetScope),
+            loadMeta(META_ACTIVE_TIMER, targetScope),
+            loadMeta(META_BREAK_SUMMARY, targetScope),
+            loadMeta(META_BOOK_CLOSED, targetScope),
+            loadAllSessions(targetScope),
           ]);
 
-        if (cancelled) return;
+        if (cancelled || loadTokenRef.current !== token) return;
 
         let deviceId = rawDevId;
         if (!deviceId) {
           deviceId = createDeviceId();
-          await saveMeta(META_DEVICE_ID, deviceId);
+          await saveMeta(META_DEVICE_ID, deviceId, targetScope);
         }
-        deviceIdRef.current = deviceId;
+        if (cancelled || loadTokenRef.current !== token) return;
 
         const parsedPause = rawPause ? Number(rawPause) : 2;
-        if (isValidPauseLimit(parsedPause)) {
-          pauseLimitRef.current = parsedPause;
-          setPauseLimitState(parsedPause);
-        }
+        const resolvedPause: PauseLimitMinutes = isValidPauseLimit(parsedPause)
+          ? parsedPause
+          : 2;
 
         const now = Date.now();
-        setNowMs(now);
-
         const parsedClosed = safeParseJson<BookClosedState>(rawClosed);
         const restoredBookState: BookClosedState =
           parsedClosed && typeof parsedClosed.bookClosed === 'boolean'
@@ -268,33 +426,61 @@ export function usePracticeTimer({
         let nextBreak: BreakSummary | null = restoredBookState.bookClosed ? null : parsedBreak;
 
         if (parsedActive && typeof parsedActive.startedAt === 'number') {
-          const evalResult = evaluateActiveTimer(parsedActive, now);
-          if (evalResult.expired && evalResult.finalizedSession && evalResult.breakSummary) {
-            const finalized = evalResult.finalizedSession;
-            await saveSessions([finalized]);
-            await saveMeta(META_ACTIVE_TIMER, '');
-            if (!restoredBookState.bookClosed) {
-              await saveMeta(META_BREAK_SUMMARY, JSON.stringify(evalResult.breakSummary));
-              nextBreak = evalResult.breakSummary;
-            } else {
-              await saveMeta(META_BREAK_SUMMARY, '');
-              nextBreak = null;
-            }
-            initialSessions = [
-              finalized,
-              ...savedSessions.filter((s) => s.id !== finalized.id),
-            ].sort((a, b) => b.startedAt - a.startedAt);
-            nextActive = null;
-          } else if (restoredBookState.bookClosed) {
-            // If explicitly closed earlier, do not resume stale active timer
-            nextActive = null;
-            await saveMeta(META_ACTIVE_TIMER, '');
-          } else {
-            nextActive = parsedActive;
+          let candidateActive = parsedActive;
+          if (!isLockedRef.current && pendingLockShiftMsRef.current > 0) {
+            const shift = pendingLockShiftMsRef.current;
+            pendingLockShiftMsRef.current = 0;
+            candidateActive = {
+              ...parsedActive,
+              startedAt: parsedActive.startedAt + shift,
+              lastActivityAt: parsedActive.lastActivityAt + shift,
+              lastConfirmedAt: parsedActive.lastConfirmedAt + shift,
+            };
+            await saveMeta(META_ACTIVE_TIMER, JSON.stringify(candidateActive), targetScope);
           }
+
+          if (isLockedRef.current) {
+            // Do NOT expire or modify active sessions while the screen is locked.
+            nextActive = restoredBookState.bookClosed ? null : candidateActive;
+          } else {
+            const evalResult = evaluateActiveTimer(candidateActive, now);
+            if (evalResult.expired && evalResult.finalizedSession && evalResult.breakSummary) {
+              const finalized = stampSessionOwner(evalResult.finalizedSession, targetScope);
+              await saveSessions([finalized], targetScope);
+              await saveMeta(META_ACTIVE_TIMER, '', targetScope);
+              if (!restoredBookState.bookClosed) {
+                await saveMeta(
+                  META_BREAK_SUMMARY,
+                  JSON.stringify(evalResult.breakSummary),
+                  targetScope
+                );
+                nextBreak = evalResult.breakSummary;
+              } else {
+                await saveMeta(META_BREAK_SUMMARY, '', targetScope);
+                nextBreak = null;
+              }
+              initialSessions = [
+                finalized,
+                ...savedSessions.filter((s) => s.id !== finalized.id),
+              ].sort((a, b) => b.startedAt - a.startedAt);
+              nextActive = null;
+            } else if (restoredBookState.bookClosed) {
+              nextActive = null;
+              await saveMeta(META_ACTIVE_TIMER, '', targetScope);
+            } else {
+              nextActive = candidateActive;
+            }
+          }
+        } else if (!isLockedRef.current && pendingLockShiftMsRef.current > 0) {
+          pendingLockShiftMsRef.current = 0;
         }
 
-        if (cancelled) return;
+        if (cancelled || loadTokenRef.current !== token) return;
+
+        deviceIdRef.current = deviceId;
+        pauseLimitRef.current = resolvedPause;
+        setPauseLimitState(resolvedPause);
+        setNowMs(now);
         sessionsRef.current = initialSessions;
         setSessions(initialSessions);
         activeTimerRef.current = nextActive;
@@ -302,22 +488,34 @@ export function usePracticeTimer({
         setBreakSummary(nextBreak);
         bookStateRef.current = restoredBookState;
         setBookState(restoredBookState);
+        activeScopeRef.current = targetScope;
       } finally {
-        if (!cancelled) setLoaded(true);
+        if (!cancelled && loadTokenRef.current === token) {
+          setLoaded(true);
+        }
       }
     }
 
     void init();
     return () => {
       cancelled = true;
+      if (activeScopeRef.current === targetScope && activeTimerRef.current) {
+        void saveMeta(
+          META_ACTIVE_TIMER,
+          JSON.stringify(activeTimerRef.current),
+          targetScope
+        ).catch(() => {});
+      }
     };
-  }, []);
+  }, [authReady, scope, isLocked]);
 
-  // 1-second UI tick & timestamp-based auto-expiry check
+  // 1-second UI tick & timestamp-based auto-expiry check (paused while passcode-locked)
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || isLocked) return;
 
     const tick = () => {
+      const targetScope = activeScopeRef.current;
+      if (!targetScope || isLockedRef.current) return;
       const now = Date.now();
       setNowMs(now);
       const current = activeTimerRef.current;
@@ -325,7 +523,7 @@ export function usePracticeTimer({
 
       const evalResult = evaluateActiveTimer(current, now);
       if (evalResult.expired && evalResult.finalizedSession && evalResult.breakSummary) {
-        commitFinalizedSession(evalResult.finalizedSession, evalResult.breakSummary);
+        commitFinalizedSession(evalResult.finalizedSession, evalResult.breakSummary, targetScope);
       }
     };
 
@@ -341,12 +539,12 @@ export function usePracticeTimer({
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [loaded, commitFinalizedSession]);
+  }, [loaded, isLocked, commitFinalizedSession]);
 
-  // Firestore session + Close book state sync listeners when signed in
+  // Firestore session + Close book state sync listeners when signed in and unlocked
   useEffect(() => {
-    if (!authReady || !user || !loaded) {
-      if (!user) {
+    if (!authReady || !user || !loaded || isLocked || activeScopeRef.current !== user.uid) {
+      if (!user || isLocked) {
         initialCloudSessionsLoadedRef.current = false;
         initialCloudTimerStateLoadedRef.current = false;
         knownRemoteSessionIdsRef.current.clear();
@@ -356,13 +554,24 @@ export function usePracticeTimer({
       return;
     }
 
+    let cancelled = false;
     const uid = user.uid;
+    const token = loadTokenRef.current;
     initialCloudSessionsLoadedRef.current = false;
     initialCloudTimerStateLoadedRef.current = false;
 
+    const isStillActive = () =>
+      !cancelled &&
+      loadTokenRef.current === token &&
+      userRef.current?.uid === uid &&
+      activeScopeRef.current === uid;
+
     const unsubSessions = subscribeToCloudSessions(
       uid,
-      (remoteSessions) => {
+      (remoteSessionsRaw) => {
+        if (!isStillActive()) return;
+        const remoteSessions = remoteSessionsRaw.filter((r) => !r.ownerId || r.ownerId === uid);
+
         const wasFirst = !initialCloudSessionsLoadedRef.current;
         initialCloudSessionsLoadedRef.current = true;
 
@@ -370,7 +579,7 @@ export function usePracticeTimer({
         for (const r of remoteSessions) nextRemoteIds.add(r.id);
         knownRemoteSessionIdsRef.current = nextRemoteIds;
 
-        const localList = sessionsRef.current;
+        const localList = sessionsRef.current.filter((l) => !l.ownerId || l.ownerId === uid);
         const mergedMap = new Map<string, PracticeSession>();
         const toSaveLocal: PracticeSession[] = [];
 
@@ -383,8 +592,9 @@ export function usePracticeTimer({
         }
         for (const l of localList) {
           if (!mergedMap.has(l.id)) {
-            mergedMap.set(l.id, l.syncDirty ? l : {...l, syncDirty: true});
-            if (!l.syncDirty) toSaveLocal.push({...l, syncDirty: true});
+            const prepared = l.syncDirty ? l : {...l, ownerId: uid, syncDirty: true};
+            mergedMap.set(l.id, prepared);
+            if (!l.syncDirty) toSaveLocal.push(prepared);
           } else {
             const existing = mergedMap.get(l.id)!;
             if (l.syncDirty && l.updatedAt > existing.updatedAt) {
@@ -401,7 +611,7 @@ export function usePracticeTimer({
         setSessionSyncError(false);
 
         if (toSaveLocal.length > 0) {
-          void saveSessions(toSaveLocal).catch(() => {});
+          void saveSessions(toSaveLocal, uid).catch(() => {});
         }
 
         if (wasFirst && merged.some((s) => s.syncDirty) && onlineRef.current) {
@@ -409,6 +619,7 @@ export function usePracticeTimer({
         }
       },
       () => {
+        if (!isStillActive()) return;
         setSessionSyncError(true);
       }
     );
@@ -416,6 +627,7 @@ export function usePracticeTimer({
     const unsubTimerState = subscribeToTimerState(
       uid,
       (remote) => {
+        if (!isStillActive()) return;
         const wasFirst = !initialCloudTimerStateLoadedRef.current;
         initialCloudTimerStateLoadedRef.current = true;
 
@@ -439,12 +651,11 @@ export function usePracticeTimer({
           };
           bookStateRef.current = nextState;
           setBookState(nextState);
-          persistBookState(nextState);
+          persistBookState(nextState, uid);
 
           if (remote.bookClosed) {
-            // Another device tapped Close book — stop break counter and finalize older active session
             setBreakSummary(null);
-            persistBreakSummary(null);
+            persistBreakSummary(null, uid);
             const cur = activeTimerRef.current;
             if (cur && cur.startedAt <= (remote.closedAt ?? remote.stateUpdatedAt)) {
               const endTs =
@@ -455,9 +666,10 @@ export function usePracticeTimer({
                 cur,
                 Math.max(cur.startedAt, endTs),
                 true,
-                'Closed book on another device'
+                'Closed book on another device',
+                uid
               );
-              commitFinalizedSession(finished, null);
+              commitFinalizedSession(finished, null, uid);
             }
           }
         } else if (local.syncDirty && onlineRef.current) {
@@ -465,11 +677,13 @@ export function usePracticeTimer({
         }
       },
       () => {
+        if (!isStillActive()) return;
         setSessionSyncError(true);
       }
     );
 
     return () => {
+      cancelled = true;
       unsubSessions();
       unsubTimerState();
     };
@@ -477,6 +691,7 @@ export function usePracticeTimer({
     authReady,
     user,
     loaded,
+    isLocked,
     commitFinalizedSession,
     persistBookState,
     persistBreakSummary,
@@ -485,28 +700,30 @@ export function usePracticeTimer({
 
   // Retry sync on reconnect
   useEffect(() => {
-    if (isOnline && user) {
+    if (isOnline && user && loaded && activeScopeRef.current === user.uid) {
       if (sessionsRef.current.some((s) => s.syncDirty) || bookStateRef.current.syncDirty) {
         void flushSessionSync();
       }
     }
-  }, [isOnline, user, flushSessionSync]);
+  }, [isOnline, user, loaded, flushSessionSync]);
 
   const setPauseLimit = useCallback((limit: PauseLimitMinutes) => {
+    const targetScope = activeScopeRef.current;
+    if (!targetScope) return;
     pauseLimitRef.current = limit;
     setPauseLimitState(limit);
-    void saveMeta(META_PAUSE_LIMIT, String(limit)).catch(() => {});
+    void saveMeta(META_PAUSE_LIMIT, String(limit), targetScope).catch(() => {});
   }, []);
 
   const recordTypingActivity = useCallback(() => {
-    if (!loaded) return;
+    const targetScope = activeScopeRef.current;
+    if (!loaded || !targetScope || isLockedRef.current) return;
     const now = Date.now();
     setNowMs(now);
     const current = activeTimerRef.current;
 
-    // Starting to type clears "Book closed" and begins a fresh session
     if (bookStateRef.current.bookClosed) {
-      setBookOpen(now);
+      setBookOpen(now, targetScope);
       const fresh: ActiveTimerState = {
         mode: 'typing',
         startedAt: now,
@@ -517,9 +734,9 @@ export function usePracticeTimer({
       };
       activeTimerRef.current = fresh;
       setActiveTimer(fresh);
-      persistActiveTimer(fresh);
+      persistActiveTimer(fresh, targetScope);
       setBreakSummary(null);
-      persistBreakSummary(null);
+      persistBreakSummary(null, targetScope);
       lastActivePersistRef.current = now;
       return;
     }
@@ -535,7 +752,7 @@ export function usePracticeTimer({
       };
       activeTimerRef.current = next;
       setActiveTimer(next);
-      persistActiveTimer(next);
+      persistActiveTimer(next, targetScope);
       lastActivePersistRef.current = now;
       return;
     }
@@ -546,7 +763,7 @@ export function usePracticeTimer({
 
     const evalResult = evaluateActiveTimer(current, now);
     if (evalResult.expired && evalResult.finalizedSession && evalResult.breakSummary) {
-      commitFinalizedSession(evalResult.finalizedSession, evalResult.breakSummary);
+      commitFinalizedSession(evalResult.finalizedSession, evalResult.breakSummary, targetScope);
       const fresh: ActiveTimerState = {
         mode: 'typing',
         startedAt: now,
@@ -557,7 +774,7 @@ export function usePracticeTimer({
       };
       activeTimerRef.current = fresh;
       setActiveTimer(fresh);
-      persistActiveTimer(fresh);
+      persistActiveTimer(fresh, targetScope);
       lastActivePersistRef.current = now;
       return;
     }
@@ -569,7 +786,7 @@ export function usePracticeTimer({
     activeTimerRef.current = updated;
     setActiveTimer(updated);
     if (now - lastActivePersistRef.current >= 1000) {
-      persistActiveTimer(updated);
+      persistActiveTimer(updated, targetScope);
       lastActivePersistRef.current = now;
     }
   }, [
@@ -581,14 +798,16 @@ export function usePracticeTimer({
   ]);
 
   const startReading = useCallback(() => {
+    const targetScope = activeScopeRef.current;
+    if (!loaded || !targetScope) return;
     const now = Date.now();
     setNowMs(now);
     const current = activeTimerRef.current;
 
     if (bookStateRef.current.bookClosed) {
-      setBookOpen(now);
+      setBookOpen(now, targetScope);
       setBreakSummary(null);
-      persistBreakSummary(null);
+      persistBreakSummary(null, targetScope);
     }
 
     if (current?.mode === 'typing') {
@@ -598,13 +817,14 @@ export function usePracticeTimer({
         current,
         endTs,
         evalResult.expired,
-        evalResult.expired ? `Paused over ${current.pauseLimitMinutes} min` : 'Switched to reading'
+        evalResult.expired ? `Paused over ${current.pauseLimitMinutes} min` : 'Switched to reading',
+        ownerIdForScope(targetScope)
       );
       const withoutDup = sessionsRef.current.filter((s) => s.id !== finished.id);
       const nextSessions = [finished, ...withoutDup].sort((a, b) => b.startedAt - a.startedAt);
       sessionsRef.current = nextSessions;
       setSessions(nextSessions);
-      void saveSessions([finished]).catch(() => {});
+      void saveSessions([finished], targetScope).catch(() => {});
       scheduleSessionSync(1500);
     }
 
@@ -618,28 +838,39 @@ export function usePracticeTimer({
     };
     activeTimerRef.current = next;
     setActiveTimer(next);
-    persistActiveTimer(next);
-  }, [persistActiveTimer, persistBreakSummary, scheduleSessionSync, setBookOpen]);
+    persistActiveTimer(next, targetScope);
+  }, [loaded, persistActiveTimer, persistBreakSummary, scheduleSessionSync, setBookOpen]);
 
   const stopReading = useCallback(() => {
+    const targetScope = activeScopeRef.current;
     const current = activeTimerRef.current;
-    if (!current || current.mode !== 'reading') return;
+    if (!targetScope || !current || current.mode !== 'reading') return;
     const now = Date.now();
     setNowMs(now);
 
     const evalResult = evaluateActiveTimer(current, now);
     if (evalResult.expired && evalResult.finalizedSession && evalResult.breakSummary) {
-      commitFinalizedSession(evalResult.finalizedSession, evalResult.breakSummary);
+      commitFinalizedSession(evalResult.finalizedSession, evalResult.breakSummary, targetScope);
       return;
     }
 
-    const session = buildPracticeSession(current, now, false, 'Stopped');
-    commitFinalizedSession(session, {
-      lastPracticeDurationMs: session.durationMs,
-      breakStartedAt: now,
-      mode: 'reading',
-      stopReason: 'Stopped',
-    });
+    const session = buildPracticeSession(
+      current,
+      now,
+      false,
+      'Stopped',
+      ownerIdForScope(targetScope)
+    );
+    commitFinalizedSession(
+      session,
+      {
+        lastPracticeDurationMs: session.durationMs,
+        breakStartedAt: now,
+        mode: 'reading',
+        stopReason: 'Stopped',
+      },
+      targetScope
+    );
   }, [commitFinalizedSession]);
 
   /**
@@ -651,6 +882,8 @@ export function usePracticeTimer({
    * NOTE: Closing the browser tab or powering off the device NEVER calls this function.
    */
   const closeBook = useCallback(() => {
+    const targetScope = activeScopeRef.current;
+    if (!loaded || !targetScope) return;
     const now = Date.now();
     setNowMs(now);
     const current = activeTimerRef.current;
@@ -670,16 +903,20 @@ export function usePracticeTimer({
           endTs = now;
         }
       } else {
-        // Typing: strictly end at last keystroke
         endTs = current.lastActivityAt;
       }
 
-      const session = buildPracticeSession(current, endTs, autoStopped, reason);
-      commitFinalizedSession(session, null);
+      const session = buildPracticeSession(
+        current,
+        endTs,
+        autoStopped,
+        reason,
+        ownerIdForScope(targetScope)
+      );
+      commitFinalizedSession(session, null, targetScope);
     } else {
-      // Clear any active break so closed time never counts as break
       setBreakSummary(null);
-      persistBreakSummary(null);
+      persistBreakSummary(null, targetScope);
     }
 
     const closed: BookClosedState = {
@@ -690,19 +927,20 @@ export function usePracticeTimer({
     };
     bookStateRef.current = closed;
     setBookState(closed);
-    persistBookState(closed);
+    persistBookState(closed, targetScope);
     scheduleSessionSync(600);
-  }, [commitFinalizedSession, persistBookState, persistBreakSummary, scheduleSessionSync]);
+  }, [commitFinalizedSession, loaded, persistBookState, persistBreakSummary, scheduleSessionSync]);
 
   const confirmStillStudying = useCallback(() => {
+    const targetScope = activeScopeRef.current;
     const current = activeTimerRef.current;
-    if (!current || current.mode !== 'reading') return;
+    if (!targetScope || !current || current.mode !== 'reading') return;
     const now = Date.now();
     setNowMs(now);
 
     const evalResult = evaluateActiveTimer(current, now);
     if (evalResult.expired && evalResult.finalizedSession && evalResult.breakSummary) {
-      commitFinalizedSession(evalResult.finalizedSession, evalResult.breakSummary);
+      commitFinalizedSession(evalResult.finalizedSession, evalResult.breakSummary, targetScope);
       return;
     }
 
@@ -713,29 +951,43 @@ export function usePracticeTimer({
     };
     activeTimerRef.current = updated;
     setActiveTimer(updated);
-    persistActiveTimer(updated);
+    persistActiveTimer(updated, targetScope);
   }, [commitFinalizedSession, persistActiveTimer]);
 
   const deleteSession = useCallback(async (sessionId: string) => {
+    const targetScope = activeScopeRef.current;
+    if (!targetScope) return;
+    const token = loadTokenRef.current;
+    const targetUid = userRef.current?.uid;
+
     const nextList = sessionsRef.current.filter((s) => s.id !== sessionId);
     sessionsRef.current = nextList;
     setSessions(nextList);
     try {
-      await deleteSessionById(sessionId);
-      if (userRef.current && knownRemoteSessionIdsRef.current.has(sessionId) && onlineRef.current) {
-        await deleteCloudSession(userRef.current.uid, sessionId);
-        knownRemoteSessionIdsRef.current.delete(sessionId);
+      await deleteSessionById(sessionId, targetScope);
+      if (
+        targetScope !== LOCAL_DB_SCOPE &&
+        targetUid === targetScope &&
+        knownRemoteSessionIdsRef.current.has(sessionId) &&
+        onlineRef.current
+      ) {
+        await deleteCloudSession(targetUid, sessionId);
+        if (loadTokenRef.current === token) {
+          knownRemoteSessionIdsRef.current.delete(sessionId);
+        }
       }
     } catch {
-      setSessionSyncError(true);
+      if (loadTokenRef.current === token) {
+        setSessionSyncError(true);
+      }
     }
   }, []);
 
   // Save active timer timestamps ONLY (never close the book on tab close or power off!)
   useEffect(() => {
     const flushActive = () => {
-      if (activeTimerRef.current) {
-        persistActiveTimer(activeTimerRef.current);
+      if (activeTimerRef.current && activeScopeRef.current) {
+        persistActiveTimer(activeTimerRef.current, activeScopeRef.current);
       }
     };
     const handleVisibility = () => {
@@ -806,5 +1058,7 @@ export function usePracticeTimer({
     confirmStillStudying,
     deleteSession,
     flushSessionSync,
+    flushLocalTimerState,
+    shiftActiveTimerAfterLock,
   };
 }

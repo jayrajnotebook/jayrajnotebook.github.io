@@ -339,5 +339,87 @@ service cloud.firestore {
         && settingId == 'timerState'
         && existing().ownerId == request.auth.uid;
     }
+
+    // ---- Shared site passcode gate (public-read salted hash, owner-only write) ----
+    function isValidPasscodeGate(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'algorithm',
+          'iterations',
+          'salt',
+          'hash',
+          'version',
+          'updatedAt',
+          'cloudUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'algorithm',
+          'iterations',
+          'salt',
+          'hash',
+          'version',
+          'updatedAt',
+          'cloudUpdatedAt'
+        ])
+        && data.ownerUid is string
+        && isValidId(data.ownerUid)
+        && data.algorithm is string
+        && data.algorithm == 'PBKDF2-SHA256'
+        && data.iterations is number
+        && data.iterations >= 100000
+        && data.iterations <= 1000000
+        && data.salt is string
+        && data.salt.size() >= 16
+        && data.salt.size() <= 128
+        && data.salt.matches('^[A-Za-z0-9+/=]+$')
+        && data.hash is string
+        && data.hash.size() >= 32
+        && data.hash.size() <= 128
+        && data.hash.matches('^[A-Za-z0-9+/=]+$')
+        && data.version is number
+        && data.version >= 1
+        && data.version <= 1000000000
+        && data.updatedAt is number
+        && data.updatedAt >= 0
+        && data.cloudUpdatedAt is timestamp;
+    }
+
+    match /appConfig/{configId} {
+      // Any visitor (signed in or not) can fetch this single doc to check the passcode gate.
+      // Contains only ownerUid and salted PBKDF2-SHA256 hash — no plain passcode or user data.
+      allow get: if configId == 'passcodeGate';
+
+      allow list: if false;
+
+      // First verified signed-in user to create passcodeGate permanently becomes ownerUid.
+      allow create: if isSignedIn()
+        && request.auth.token.email_verified == true
+        && configId == 'passcodeGate'
+        && isValidPasscodeGate(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().version == 1
+        && incoming().cloudUpdatedAt == request.time;
+
+      // Only the saved ownerUid can update the passcode hash; ownerUid cannot be changed.
+      allow update: if isVerifiedOwner(existing().ownerUid)
+        && configId == 'passcodeGate'
+        && isValidPasscodeGate(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().version == existing().version + 1
+        && incoming().cloudUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'algorithm',
+          'iterations',
+          'salt',
+          'hash',
+          'version',
+          'updatedAt',
+          'cloudUpdatedAt'
+        ]);
+
+      // Prevent client-side deletion so nobody can reset ownership by deleting and recreating.
+      allow delete: if false;
+    }
   }
 }

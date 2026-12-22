@@ -214,4 +214,8 @@
   .a4-sheet::before {
     display: none !important;
   }
+
+  [data-passcode-locked="true"] {
+    display: none !important;
+  }
 }

@@ -163,6 +163,8 @@ export async function pushDirtySessionsToCloud(
 
   for (const s of dirtySessions) {
     if (!SESSION_LIMITS.idPattern.test(s.id)) continue;
+    // Strict account isolation guard: never upload another account's session.
+    if (s.ownerId && s.ownerId !== uid) continue;
     const docPath = `users/${uid}/sessions/${s.id}`;
     const docRef = doc(db, 'users', uid, 'sessions', s.id);
     const exists = knownRemoteIds.has(s.id);

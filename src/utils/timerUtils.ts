@@ -87,13 +87,15 @@ export function buildPracticeSession(
   active: ActiveTimerState,
   endedAt: number,
   autoStopped: boolean,
-  stopReason: string
+  stopReason: string,
+  ownerId?: string
 ): PracticeSession {
   const safeEnd = Math.max(active.startedAt, endedAt);
   const durationMs = Math.min(SESSION_LIMITS.maxDurationMs, Math.max(0, safeEnd - active.startedAt));
   const now = Date.now();
   return {
     id: `${active.deviceId}_${active.startedAt}`,
+    ...(ownerId ? {ownerId} : {}),
     deviceId: active.deviceId,
     mode: active.mode,
     date: getLocalDateKey(active.startedAt),
