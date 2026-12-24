@@ -1,4 +1,4 @@
-import {Plus, RotateCcw, Trash2, X} from 'lucide-react';
+import {Plus, Printer, RotateCcw, Share2, Trash2, X} from 'lucide-react';
 import {useState} from 'react';
 import type {NotebookPage} from '../types/notebook';
 import {formatShortDate} from '../utils/dateFormat';
@@ -15,6 +15,8 @@ interface PageIndexDrawerProps {
   onTrashPage: (pageId: string) => void;
   onRestorePage: (pageId: string) => void;
   onDeleteForever: (pageId: string) => void;
+  onPrint: () => void;
+  onShare: () => void;
 }
 
 export function PageIndexDrawer({
@@ -28,6 +30,8 @@ export function PageIndexDrawer({
   onTrashPage,
   onRestorePage,
   onDeleteForever,
+  onPrint,
+  onShare,
 }: PageIndexDrawerProps) {
   const [tab, setTab] = useState<'pages' | 'trash'>('pages');
   const [confirmTrashId, setConfirmTrashId] = useState<string | null>(null);
@@ -282,7 +286,31 @@ export function PageIndexDrawer({
           )}
         </div>
 
-        <div className="border-t border-slate-200 p-4">
+        <div className="space-y-2 border-t border-slate-200 p-4">
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                closeDrawer();
+                onPrint();
+              }}
+              className="flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 cursor-pointer"
+            >
+              <Printer className="h-4 w-4" aria-hidden="true" />
+              <span>Print</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                closeDrawer();
+                onShare();
+              }}
+              className="flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 cursor-pointer"
+            >
+              <Share2 className="h-4 w-4" aria-hidden="true" />
+              <span>Share</span>
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => {

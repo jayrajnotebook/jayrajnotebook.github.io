@@ -53,7 +53,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          cacheId: 'jayraj-notebook-v5',
+          cacheId: 'jayraj-notebook-v6',
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,

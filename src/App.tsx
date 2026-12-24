@@ -3,12 +3,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  FileDown,
   List,
   Lock,
   MoreVertical,
   Plus,
+  Printer,
   Search,
+  Share2,
   Shield,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import {
@@ -22,6 +26,7 @@ import {
 import {A4LinedPage} from './components/A4LinedPage';
 import {AccountMenu} from './components/AccountMenu';
 import {AppUpdateBanner} from './components/AppUpdateBanner';
+import {ExportOptionsModal, type ExportModalMode} from './components/ExportOptionsModal';
 import {PageIndexDrawer} from './components/PageIndexDrawer';
 import {PasscodeGateScreen} from './components/PasscodeGateScreen';
 import {PasscodeSettingsModal} from './components/PasscodeSettingsModal';
@@ -66,6 +71,16 @@ import {
   type SaveState,
 } from './types/notebook';
 import {getDayNameFromDateString} from './utils/dateFormat';
+import {
+  buildShareText,
+  buildShareTitle,
+  canSharePdfFile,
+  downloadBlob,
+  generateNotebookPdfBlob,
+  resolveSelectedPages,
+  safeCopyText,
+  type PrintRangeConfig,
+} from './utils/exportPdf';
 import {sanitizeNotebookHtml} from './utils/htmlSanitizer';
 import {
   createBlankPage,
@@ -101,6 +116,13 @@ export default function App() {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isPasscodeSettingsOpen, setIsPasscodeSettingsOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [exportModalMode, setExportModalMode] = useState<ExportModalMode>(null);
+  const [printRange, setPrintRange] = useState<PrintRangeConfig>({
+    mode: 'all',
+    from: 1,
+    to: 1,
+  });
+  const [pdfBusy, setPdfBusy] = useState(false);
   const [jumpInput, setJumpInput] = useState('1');
   const [turnDirection, setTurnDirection] = useState<'next' | 'prev' | null>(null);
   const [pendingCaretOffset, setPendingCaretOffset] = useState<number | null>(null);
@@ -1156,6 +1178,129 @@ export default function App() {
   const canGoPrev = activeIndex > 0;
   const canGoNext = activeIndex < activePages.length - 1;
 
+  // Keep custom range upper bound valid as pages are added/removed
+  useEffect(() => {
+    if (activePages.length === 0) return;
+    setPrintRange((prev) => {
+      const clampedTo = Math.min(activePages.length, Math.max(1, prev.to));
+      const clampedFrom = Math.min(clampedTo, Math.max(1, prev.from));
+      if (prev.mode === 'all' && prev.to !== activePages.length) {
+        return {...prev, from: 1, to: activePages.length};
+      }
+      if (clampedFrom !== prev.from || clampedTo !== prev.to) {
+        return {...prev, from: clampedFrom, to: clampedTo};
+      }
+      return prev;
+    });
+  }, [activePages.length]);
+
+  const exportSelection = useMemo(
+    () => resolveSelectedPages(activePages, activePageId, printRange),
+    [activePages, activePageId, printRange]
+  );
+
+  // Must invoke window.print() synchronously inside the tap handler (no await, no window.open)
+  const handlePrintDirect = useCallback(() => {
+    setIsMobileMenuOpen(false);
+    setExportModalMode(null);
+    if (typeof window === 'undefined' || typeof window.print !== 'function') {
+      setExportModalMode('print-unavailable');
+      return;
+    }
+    try {
+      window.print();
+    } catch {
+      setExportModalMode('print-unavailable');
+    }
+  }, []);
+
+  const handleSavePdf = useCallback(async () => {
+    if (exportSelection.pages.length === 0 || pdfBusy) return;
+    setIsMobileMenuOpen(false);
+    setPdfBusy(true);
+    try {
+      const {blob, filename} = await generateNotebookPdfBlob(
+        exportSelection.pages,
+        activePages
+      );
+      downloadBlob(blob, filename);
+      setExportModalMode(null);
+      setNotice({tone: 'info', message: `Saved ${filename} to your downloads.`});
+    } catch {
+      setNotice({
+        tone: 'error',
+        message: 'Could not create the PDF right now. Try again in a moment.',
+      });
+    } finally {
+      setPdfBusy(false);
+    }
+  }, [activePages, exportSelection.pages, pdfBusy]);
+
+  const handleSharePdf = useCallback(async () => {
+    if (exportSelection.pages.length === 0 || pdfBusy) return;
+    setIsMobileMenuOpen(false);
+    setPdfBusy(true);
+    try {
+      const {blob, filename} = await generateNotebookPdfBlob(
+        exportSelection.pages,
+        activePages
+      );
+      if (canSharePdfFile(filename) && typeof File !== 'undefined') {
+        const file = new File([blob], filename, {type: 'application/pdf'});
+        try {
+          await navigator.share({
+            title: buildShareTitle(exportSelection.pages),
+            files: [file],
+          });
+          setExportModalMode(null);
+          return;
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return;
+          }
+          // Fall back to direct download if OS rejects file share
+        }
+      }
+      downloadBlob(blob, filename);
+      setExportModalMode(null);
+      setNotice({tone: 'info', message: `Saved ${filename} to your downloads.`});
+    } catch {
+      setNotice({
+        tone: 'error',
+        message: 'Could not prepare the PDF right now. Try again in a moment.',
+      });
+    } finally {
+      setPdfBusy(false);
+    }
+  }, [activePages, exportSelection.pages, pdfBusy]);
+
+  const handleCopyShareText = useCallback(async (): Promise<boolean> => {
+    const text = buildShareText(exportSelection.pages);
+    const ok = await safeCopyText(text);
+    setNotice(
+      ok
+        ? {tone: 'info', message: 'Copied text to clipboard.'}
+        : {tone: 'error', message: 'Could not copy text automatically. Try Download PDF instead.'}
+    );
+    return ok;
+  }, [exportSelection.pages]);
+
+  const handleShare = useCallback(() => {
+    setIsMobileMenuOpen(false);
+    if (exportSelection.pages.length === 0) return;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      const title = buildShareTitle(exportSelection.pages);
+      const text = buildShareText(exportSelection.pages);
+      // Invoke navigator.share directly inside the tap gesture
+      navigator.share({title, text}).catch((err) => {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setExportModalMode('share-fallback');
+      });
+      return;
+    }
+    setExportModalMode('share-fallback');
+  }, [exportSelection.pages]);
+
   // Hard gate: nothing from the notebook (including regular sign-in) is mounted or printable while locked
   if (!gate.isUnlocked) {
     return (
@@ -1285,6 +1430,26 @@ export default function App() {
 
             <button
               type="button"
+              onClick={handlePrintDirect}
+              aria-label="Print notebook"
+              title="Print"
+              className="hidden min-h-[38px] min-w-[38px] items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] shrink-0 cursor-pointer md:inline-flex"
+            >
+              <Printer className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleShare}
+              aria-label="Share notebook"
+              title="Share"
+              className="hidden min-h-[38px] min-w-[38px] items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] shrink-0 cursor-pointer md:inline-flex"
+            >
+              <Share2 className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => setIsPasscodeSettingsOpen(true)}
               aria-label="Passcode lock settings"
               title="Passcode lock settings"
@@ -1337,20 +1502,51 @@ export default function App() {
             {isMobileMenuOpen && (
               <div
                 role="menu"
-                className="absolute right-0 z-50 mt-2 w-56 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl"
+                className="absolute right-0 z-50 mt-2 w-60 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl"
               >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={handlePrintDirect}
+                  className="flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 cursor-pointer"
+                >
+                  <Printer className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Print</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={handleShare}
+                  className="flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 cursor-pointer"
+                >
+                  <Share2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Share</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={pdfBusy}
+                  onClick={() => void handleSavePdf()}
+                  className="flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                >
+                  <FileDown className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{pdfBusy ? 'Creating PDF…' : 'Save as PDF'}</span>
+                </button>
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => {
                     setIsMobileMenuOpen(false);
-                    setIsPasscodeSettingsOpen(true);
+                    setExportModalMode('page-range');
                   }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  className="flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-100 cursor-pointer"
                 >
-                  <Shield className="h-4 w-4" aria-hidden="true" />
-                  <span>Passcode settings</span>
+                  <SlidersHorizontal className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Page range</span>
                 </button>
+
+                <div className="my-1 border-t border-slate-100" />
+
                 <button
                   type="button"
                   role="menuitem"
@@ -1358,10 +1554,22 @@ export default function App() {
                     setIsMobileMenuOpen(false);
                     void handleLockNow();
                   }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  className="flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-100 cursor-pointer"
                 >
-                  <Lock className="h-4 w-4" aria-hidden="true" />
+                  <Lock className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>Lock now</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setIsPasscodeSettingsOpen(true);
+                  }}
+                  className="flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <Shield className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Settings</span>
                 </button>
                 {!pwaInstall.isInstalled && pwaInstall.isInstallable && (
                   <button
@@ -1371,9 +1579,9 @@ export default function App() {
                       setIsMobileMenuOpen(false);
                       void pwaInstall.install();
                     }}
-                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm font-medium text-[#1E293B] hover:bg-slate-100 cursor-pointer"
+                    className="flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm font-medium text-[#1E293B] hover:bg-slate-100 cursor-pointer"
                   >
-                    <Download className="h-4 w-4" aria-hidden="true" />
+                    <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span>Install app</span>
                   </button>
                 )}
@@ -1500,7 +1708,7 @@ export default function App() {
       </main>
 
       {/* Dedicated print-only multi-sheet A4 layout (never rendered while passcode-locked) */}
-      <PrintNotebookPages pages={activePages} />
+      <PrintNotebookPages items={exportSelection.pages} allPages={activePages} />
 
       {/* Mobile bottom thumb-friendly page turn bar (compact, 52px) */}
       <nav
@@ -1562,6 +1770,8 @@ export default function App() {
         onTrashPage={handleTrashPage}
         onRestorePage={handleRestorePage}
         onDeleteForever={(id) => void handleDeleteForever(id)}
+        onPrint={handlePrintDirect}
+        onShare={handleShare}
       />
 
       <SearchModal
@@ -1591,6 +1801,22 @@ export default function App() {
         onChangePasscode={(cur, next, confirm) =>
           gate.changePasscode(user, cur, next, confirm)
         }
+      />
+
+      <ExportOptionsModal
+        mode={exportModalMode}
+        totalPages={activePages.length}
+        activePageNumber={activeIndex + 1}
+        range={printRange}
+        rangeLabel={exportSelection.label}
+        pdfBusy={pdfBusy}
+        onClose={() => setExportModalMode(null)}
+        onRangeChange={setPrintRange}
+        onPrintDirect={handlePrintDirect}
+        onSavePdf={() => void handleSavePdf()}
+        onShareText={handleShare}
+        onSharePdf={() => void handleSharePdf()}
+        onCopyText={handleCopyShareText}
       />
     </div>
   );

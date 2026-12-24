@@ -1,23 +1,24 @@
 import type {NotebookPage} from '../types/notebook';
+import type {NumberedNotebookPage} from '../utils/exportPdf';
 import {ensureNotebookHtml, sanitizeNotebookHtml} from '../utils/htmlSanitizer';
 
 interface PrintNotebookPagesProps {
-  pages: NotebookPage[];
+  items: NumberedNotebookPage[];
+  allPages: NotebookPage[];
 }
 
 /**
- * Print-only representation of all active notebook pages.
+ * Print-only representation of the selected notebook pages (honors Page range).
  * Renders DOMPurify-sanitized rich HTML so bold, italic, fonts, colors, highlights,
  * headings, lists, checklists, tables, links, blockquotes, and line spacing print faithfully
  * across A4 sheets with each notebook page starting on a new sheet.
  */
-export function PrintNotebookPages({pages}: PrintNotebookPagesProps) {
+export function PrintNotebookPages({items, allPages}: PrintNotebookPagesProps) {
   return (
     <div className="print-only-book" aria-hidden="true">
-      {pages.map((page, idx) => {
-        const pageNumber = idx + 1;
+      {items.map(({page, pageNumber}) => {
         const prevIdx = page.continuedFromPageId
-          ? pages.findIndex((p) => p.id === page.continuedFromPageId)
+          ? allPages.findIndex((p) => p.id === page.continuedFromPageId)
           : -1;
         const prevNumber = prevIdx >= 0 ? prevIdx + 1 : null;
         const safeHtml = sanitizeNotebookHtml(ensureNotebookHtml(page.body));
