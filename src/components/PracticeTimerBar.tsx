@@ -1,4 +1,4 @@
-import {Book, BookOpen, History, Square} from 'lucide-react';
+import {Book, BookOpen, FileText, History, Square} from 'lucide-react';
 import {
   PAUSE_LIMIT_OPTIONS,
   type ActiveTimerState,
@@ -19,6 +19,8 @@ interface PracticeTimerBarProps {
   lastPracticeDurationMs: number | null;
   pauseLimitMinutes: PauseLimitMinutes;
   sessionCount: number;
+  printLayout?: boolean;
+  onTogglePrintLayout?: () => void;
   onPauseLimitChange: (limit: PauseLimitMinutes) => void;
   onStartReading: () => void;
   onStopReading: () => void;
@@ -39,6 +41,8 @@ export function PracticeTimerBar({
   lastPracticeDurationMs,
   pauseLimitMinutes,
   sessionCount,
+  printLayout = false,
+  onTogglePrintLayout,
   onPauseLimitChange,
   onStartReading,
   onStopReading,
@@ -52,11 +56,11 @@ export function PracticeTimerBar({
   return (
     <section
       aria-label="Practice timer"
-      className="no-print w-full max-w-[794px] rounded-xl border border-slate-300/80 bg-white px-4 py-2.5 shadow-sm"
+      className="no-print mx-auto w-full max-w-[800px] min-w-0 shrink-0 rounded-xl border border-slate-300/80 bg-white px-2.5 py-2 shadow-sm sm:px-4 sm:py-2.5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         {/* Live status & last practice / break summary */}
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-sm">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
           {isPractising ? (
             <>
               <span className="font-semibold text-emerald-700 whitespace-nowrap">
@@ -121,9 +125,9 @@ export function PracticeTimerBar({
           )}
         </div>
 
-        {/* Controls: Pause limit, Study without writing / Stop, Close book, History */}
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-1.5 text-xs text-slate-500 whitespace-nowrap">
+        {/* Controls: Pause limit, Study without writing / Stop, Close book, History, desktop Print layout */}
+        <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto sm:gap-2">
+          <label className="flex items-center gap-1 text-xs text-slate-500 whitespace-nowrap">
             <span>Pause</span>
             <select
               aria-label="Pause limit in minutes"
@@ -132,7 +136,7 @@ export function PracticeTimerBar({
               onChange={(e) =>
                 onPauseLimitChange(Number(e.target.value) as PauseLimitMinutes)
               }
-              className="h-8 rounded-md border border-slate-300 bg-slate-50 px-2 text-xs font-medium text-slate-800 focus:border-[#2563EB] focus:bg-white focus:outline-none disabled:opacity-60 cursor-pointer"
+              className="h-8 rounded-md border border-slate-300 bg-slate-50 px-1.5 text-[16px] font-medium text-slate-800 focus:border-[#2563EB] focus:bg-white focus:outline-none disabled:opacity-60 cursor-pointer sm:px-2 sm:text-xs"
             >
               {PAUSE_LIMIT_OPTIONS.map((mins) => (
                 <option key={mins} value={mins}>
@@ -146,7 +150,7 @@ export function PracticeTimerBar({
             <button
               type="button"
               onClick={onStopReading}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-red-600 px-3 text-xs font-medium text-white transition-colors hover:bg-red-700 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-red-600 px-2.5 text-xs font-medium text-white transition-colors hover:bg-red-700 whitespace-nowrap shrink-0 cursor-pointer sm:px-3"
             >
               <Square className="h-3 w-3 fill-current" aria-hidden="true" />
               <span>Stop</span>
@@ -155,7 +159,7 @@ export function PracticeTimerBar({
             <button
               type="button"
               onClick={onStartReading}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer sm:px-2.5"
             >
               <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Study without writing</span>
@@ -166,7 +170,7 @@ export function PracticeTimerBar({
             <button
               type="button"
               onClick={onCloseBook}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50 px-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer sm:px-2.5"
             >
               <Book className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Close book</span>
@@ -177,11 +181,27 @@ export function PracticeTimerBar({
             type="button"
             onClick={onOpenHistory}
             aria-label="Open practice session history"
-            className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex h-8 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer sm:gap-1.5 sm:px-2"
           >
             <History className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="tabular-nums">History{sessionCount > 0 ? ` (${sessionCount})` : ''}</span>
           </button>
+
+          {onTogglePrintLayout && (
+            <button
+              type="button"
+              onClick={onTogglePrintLayout}
+              aria-pressed={printLayout}
+              className={`hidden h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer lg:inline-flex ${
+                printLayout
+                  ? 'border border-[#2563EB] bg-blue-50 text-[#1d4ed8] hover:bg-blue-100'
+                  : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Print layout</span>
+            </button>
+          )}
         </div>
       </div>
 

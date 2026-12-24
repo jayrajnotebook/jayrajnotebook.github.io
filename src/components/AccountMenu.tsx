@@ -52,10 +52,10 @@ export function AccountMenu({
       <button
         type="button"
         onClick={onSignIn}
-        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer sm:px-3"
+        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer md:px-3"
       >
         <LogIn className="h-4 w-4" aria-hidden="true" />
-        <span className="hidden sm:inline">Sign in</span>
+        <span className="hidden md:inline">Sign in</span>
       </button>
     );
   }

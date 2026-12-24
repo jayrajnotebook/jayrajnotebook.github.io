@@ -2,8 +2,10 @@ import {onAuthStateChanged, signInWithPopup, signOut, type User} from 'firebase/
 import {
   ChevronLeft,
   ChevronRight,
+  Download,
   List,
   Lock,
+  MoreVertical,
   Plus,
   Search,
   Shield,
@@ -19,11 +21,13 @@ import {
 } from 'react';
 import {A4LinedPage} from './components/A4LinedPage';
 import {AccountMenu} from './components/AccountMenu';
+import {AppUpdateBanner} from './components/AppUpdateBanner';
 import {PageIndexDrawer} from './components/PageIndexDrawer';
 import {PasscodeGateScreen} from './components/PasscodeGateScreen';
 import {PasscodeSettingsModal} from './components/PasscodeSettingsModal';
 import {PracticeTimerBar} from './components/PracticeTimerBar';
 import {PWAInstallButton} from './components/PWAInstallButton';
+import {PrintNotebookPages} from './components/PrintNotebookPages';
 import {SearchModal} from './components/SearchModal';
 import {SessionHistoryModal} from './components/SessionHistoryModal';
 import {
@@ -51,28 +55,31 @@ import {
   pushDirtyPagesToCloud,
   subscribeToCloudPages,
 } from './firebase/syncService';
+import {useAppUpdate} from './hooks/useAppUpdate';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {usePasscodeGate} from './hooks/usePasscodeGate';
 import {usePracticeTimer} from './hooks/usePracticeTimer';
+import {usePWAInstall} from './hooks/usePWAInstall';
 import {
-  A4_WIDTH_PX,
   type CloudSyncState,
   type NotebookPage,
   type SaveState,
 } from './types/notebook';
 import {getDayNameFromDateString} from './utils/dateFormat';
 import {
-  cascadePageOverflow,
   createBlankPage,
   isPageCompletelyBlank,
 } from './utils/pagination';
 
 const LAST_PAGE_META_KEY = 'lastActivePageId';
+const PRINT_LAYOUT_STORAGE_KEY = 'jayraj_print_layout';
 const LOCAL_SAVE_DEBOUNCE_MS = 240;
 const CLOUD_SYNC_DEBOUNCE_MS = 3500; // Wait 3.5 seconds after typing stops before syncing online
 
 export default function App() {
   const isOnline = useOnlineStatus();
+  const appUpdate = useAppUpdate();
+  const pwaInstall = usePWAInstall();
 
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -92,6 +99,7 @@ export default function App() {
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isPasscodeSettingsOpen, setIsPasscodeSettingsOpen] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [jumpInput, setJumpInput] = useState('1');
   const [turnDirection, setTurnDirection] = useState<'next' | 'prev' | null>(null);
   const [pendingCaretOffset, setPendingCaretOffset] = useState<number | null>(null);
@@ -110,8 +118,27 @@ export default function App() {
   });
   shiftTimerAfterLockRef.current = timer.shiftActiveTimerAfterLock;
 
-  const [pageScale, setPageScale] = useState<number>(1);
+  const [printLayout, setPrintLayout] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(PRINT_LAYOUT_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const deskRef = useRef<HTMLDivElement | null>(null);
+  const mobileMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const togglePrintLayout = useCallback(() => {
+    setPrintLayout((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(PRINT_LAYOUT_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const dbScope: DbScope = user?.uid ?? LOCAL_DB_SCOPE;
   const activeScopeRef = useRef<DbScope | null>(null);
@@ -151,24 +178,24 @@ export default function App() {
     [pages]
   );
 
-  // Compute exact visual scale for fixed A4 sheet across Windows & Android viewports
+  // Close mobile overflow menu on outside click or Escape
   useEffect(() => {
-    const desk = deskRef.current;
-    if (!desk) return;
-
-    const updateScale = () => {
-      const width = desk.clientWidth;
-      const horizontalPad = width < 640 ? 24 : width < 1024 ? 48 : 136;
-      const available = Math.max(240, width - horizontalPad);
-      const nextScale = Math.min(1, available / A4_WIDTH_PX);
-      setPageScale(Number(nextScale.toFixed(4)));
+    if (!isMobileMenuOpen) return;
+    const handleClick = (e: MouseEvent) => {
+      if (mobileMenuRef.current && !mobileMenuRef.current.contains(e.target as Node)) {
+        setIsMobileMenuOpen(false);
+      }
     };
-
-    updateScale();
-    const ro = new ResizeObserver(updateScale);
-    ro.observe(desk);
-    return () => ro.disconnect();
-  }, []);
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMobileMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClick);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleClick);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [isMobileMenuOpen]);
 
   // Firebase Auth listener + signed-in Firestore connection check
   useEffect(() => {
@@ -963,46 +990,23 @@ export default function App() {
   );
 
   const handleBodyChange = useCallback(
-    (pageId: string, value: string, caretOffset: number | null) => {
-      const currentAll = pagesRef.current;
-      const trashedList = currentAll.filter((p) => Boolean(p.deletedAt));
-      const activeList = currentAll
-        .filter((p) => !p.deletedAt)
-        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.createdAt - b.createdAt);
-
-      const idx = activeList.findIndex((p) => p.id === pageId);
+    (pageId: string, value: string, _caretOffset: number | null) => {
+      const currentList = pagesRef.current;
+      const idx = currentList.findIndex((p) => p.id === pageId);
       if (idx === -1) return;
 
-      const updatedBase: NotebookPage = {
-        ...activeList[idx],
+      const prevPage = currentList[idx];
+      const nextPage: NotebookPage = {
+        ...prevPage,
         body: value,
-        version: (activeList[idx].version ?? 1) + 1,
+        version: (prevPage.version ?? 1) + 1,
         syncDirty: true,
         updatedAt: Date.now(),
       };
-      const workingList = [...activeList];
-      workingList[idx] = updatedBase;
-
-      const result = cascadePageOverflow(workingList, idx, caretOffset);
-      const changedMap = new Map<string, NotebookPage>();
-      changedMap.set(
-        updatedBase.id,
-        result.pages.find((p) => p.id === updatedBase.id) ?? updatedBase
-      );
-      for (const p of result.changedPages) {
-        changedMap.set(p.id, p);
-      }
-
-      const nextAll = [...result.pages, ...trashedList];
-      commitPages(nextAll);
-      scheduleLocalSave(Array.from(changedMap.values()), true);
-
-      if (result.targetPageId !== pageId) {
-        setTurnDirection('next');
-        setActivePageId(result.targetPageId);
-        setPendingCaretOffset(result.targetCaretOffset ?? 0);
-        deskRef.current?.scrollTo({top: 0, behavior: 'auto'});
-      }
+      const nextList = [...currentList];
+      nextList[idx] = nextPage;
+      commitPages(nextList);
+      scheduleLocalSave([nextPage], true);
     },
     [commitPages, scheduleLocalSave]
   );
@@ -1153,44 +1157,62 @@ export default function App() {
   // Hard gate: nothing from the notebook (including regular sign-in) is mounted or printable while locked
   if (!gate.isUnlocked) {
     return (
-      <div data-passcode-locked="true" className="h-full w-full">
-        <PasscodeGateScreen
-          status={gate.status}
-          config={gate.config}
-          user={user}
-          authReady={authReady}
-          rememberChoice={gate.rememberChoice}
-          lockoutRemainingSec={gate.lockoutRemainingSec}
-          busy={gate.busy}
-          onRetryLoad={() => void gate.retryLoad()}
-          onUnlock={gate.unlock}
-          onSetup={(pass, confirm, choice) => gate.setupPasscode(user, pass, confirm, choice)}
-          onResetAsOwner={(pass, confirm, choice) =>
-            gate.resetPasscodeAsOwner(user, pass, confirm, choice)
-          }
-          onSignInForOwner={handleSignInForOwnerGate}
-          onSignOutWrongOwner={handleSignOutWrongOwner}
+      <div data-passcode-locked="true" className="flex h-full w-full flex-col">
+        <AppUpdateBanner
+          visible={appUpdate.updateAvailable}
+          updating={appUpdate.updating}
+          onRefresh={() => void appUpdate.applyUpdate()}
         />
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <PasscodeGateScreen
+            status={gate.status}
+            config={gate.config}
+            user={user}
+            authReady={authReady}
+            rememberChoice={gate.rememberChoice}
+            lockoutRemainingSec={gate.lockoutRemainingSec}
+            busy={gate.busy}
+            onRetryLoad={() => void gate.retryLoad()}
+            onUnlock={gate.unlock}
+            onSetup={(pass, confirm, choice) => gate.setupPasscode(user, pass, confirm, choice)}
+            onResetAsOwner={(pass, confirm, choice) =>
+              gate.resetPasscodeAsOwner(user, pass, confirm, choice)
+            }
+            onSignInForOwner={handleSignInForOwnerGate}
+            onSignOutWrongOwner={handleSignOutWrongOwner}
+          />
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col bg-[#e6eaef] text-slate-900">
-      {/* Compact single-row top bar */}
-      <header className="no-print sticky top-0 z-30 flex h-13 shrink-0 items-center justify-between gap-2 border-b border-slate-300/80 bg-white/95 px-3 backdrop-blur-sm sm:h-14 sm:px-5 lg:gap-6">
+    <div className="flex h-full w-full max-w-full flex-col overflow-x-hidden bg-[#e6eaef] text-slate-900">
+      <AppUpdateBanner
+        visible={appUpdate.updateAvailable}
+        updating={appUpdate.updating}
+        onRefresh={() =>
+          void appUpdate.applyUpdate(async () => {
+            await flushLocalSaves();
+            timer.flushLocalTimerState();
+          })
+        }
+      />
+
+      {/* Compact single-row top bar that fits cleanly on 360px+ phones */}
+      <header className="no-print sticky top-0 z-30 flex h-13 w-full max-w-full shrink-0 items-center justify-between gap-1.5 border-b border-slate-300/80 bg-white/95 px-2 backdrop-blur-sm sm:h-14 sm:gap-2 sm:px-3 lg:gap-4 lg:px-5">
         {/* Left: Pages toggle + brand title */}
-        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none sm:gap-3">
           <button
             type="button"
             onClick={() => setIsIndexOpen(true)}
             aria-label="Open pages and Trash"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] cursor-pointer"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] cursor-pointer sm:h-10 sm:w-10"
           >
             <List className="h-5 w-5" aria-hidden="true" />
           </button>
           <span
-            className="truncate text-[17px] font-semibold tracking-tight text-slate-900 whitespace-nowrap"
+            className="truncate text-[15px] font-semibold tracking-tight text-slate-900 sm:text-[16px] lg:text-[17px]"
             style={{fontFamily: 'var(--font-paper)'}}
           >
             Jayraj Notebook
@@ -1198,7 +1220,7 @@ export default function App() {
         </div>
 
         {/* Center (Desktop): Page turn + Jump to page + honest sync status */}
-        <div className="hidden items-center gap-4 md:flex">
+        <div className="hidden items-center gap-3 lg:flex xl:gap-4">
           <div className="flex items-center gap-1">
             <button
               type="button"
@@ -1239,45 +1261,47 @@ export default function App() {
             </button>
           </div>
 
-          <span className={`text-xs whitespace-nowrap ${statusMeta.className}`}>
+          <span className={`hidden text-xs whitespace-nowrap xl:inline ${statusMeta.className}`}>
             {statusMeta.text}
           </span>
         </div>
 
-        {/* Right: Search, Install, Sign in/Account, New Page */}
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        {/* Right: Search, desktop direct buttons, mobile More menu, Account, New Page */}
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           <button
             type="button"
             onClick={() => setIsSearchOpen(true)}
             aria-label="Search pages"
-            className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1.5 rounded-lg px-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer sm:px-2.5"
+            className="inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-lg text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer sm:h-[38px] sm:w-auto sm:px-2.5"
           >
             <Search className="h-4 w-4" aria-hidden="true" />
             <span className="hidden lg:inline">Search</span>
           </button>
 
-          <PWAInstallButton />
+          <div className="hidden sm:flex sm:items-center sm:gap-2">
+            <PWAInstallButton />
 
-          <button
-            type="button"
-            onClick={() => setIsPasscodeSettingsOpen(true)}
-            aria-label="Passcode lock settings"
-            title="Passcode lock settings"
-            className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] shrink-0 cursor-pointer"
-          >
-            <Shield className="h-4 w-4" aria-hidden="true" />
-          </button>
+            <button
+              type="button"
+              onClick={() => setIsPasscodeSettingsOpen(true)}
+              aria-label="Passcode lock settings"
+              title="Passcode lock settings"
+              className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] shrink-0 cursor-pointer"
+            >
+              <Shield className="h-4 w-4" aria-hidden="true" />
+            </button>
 
-          <button
-            type="button"
-            onClick={() => void handleLockNow()}
-            aria-label="Lock now"
-            title="Lock now"
-            className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer lg:px-2.5"
-          >
-            <Lock className="h-4 w-4" aria-hidden="true" />
-            <span className="hidden xl:inline">Lock now</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => void handleLockNow()}
+              aria-label="Lock now"
+              title="Lock now"
+              className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer lg:px-2.5"
+            >
+              <Lock className="h-4 w-4" aria-hidden="true" />
+              <span className="hidden xl:inline">Lock now</span>
+            </button>
+          </div>
 
           <AccountMenu
             user={user}
@@ -1296,14 +1320,73 @@ export default function App() {
             }}
           />
 
+          {/* Compact mobile overflow menu so all controls fit cleanly on 360px phones */}
+          <div ref={mobileMenuRef} className="relative sm:hidden">
+            <button
+              type="button"
+              onClick={() => setIsMobileMenuOpen((v) => !v)}
+              aria-label="More options"
+              aria-expanded={isMobileMenuOpen}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 cursor-pointer"
+            >
+              <MoreVertical className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            {isMobileMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 z-50 mt-2 w-56 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setIsPasscodeSettingsOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <Shield className="h-4 w-4" aria-hidden="true" />
+                  <span>Passcode settings</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    void handleLockNow();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <Lock className="h-4 w-4" aria-hidden="true" />
+                  <span>Lock now</span>
+                </button>
+                {!pwaInstall.isInstalled && pwaInstall.isInstallable && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      void pwaInstall.install();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm font-medium text-[#1E293B] hover:bg-slate-100 cursor-pointer"
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    <span>Install app</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={handleAddPage}
             aria-label="Add new page"
-            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[#1E293B] px-2.5 text-sm font-medium text-white transition-colors hover:bg-[#334155] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer sm:px-3.5"
+            className="inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-lg bg-[#1E293B] text-sm font-medium text-white transition-colors hover:bg-[#334155] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer sm:h-[38px] md:w-auto md:px-3.5"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
-            <span className="hidden sm:inline">New page</span>
+            <span className="hidden md:inline">New page</span>
           </button>
         </div>
       </header>
@@ -1342,12 +1425,12 @@ export default function App() {
         </div>
       )}
 
-      {/* Main A4 notebook desk canvas */}
+      {/* Main fluid notebook desk canvas */}
       <main
         ref={deskRef}
-        className="print-canvas relative flex flex-1 flex-col items-center gap-4 overflow-x-hidden overflow-y-auto px-3 py-4 pb-20 sm:px-6 sm:py-6 md:pb-12"
+        className="screen-only relative flex w-full max-w-full flex-1 flex-col items-center gap-3 overflow-x-hidden overflow-y-auto px-2 py-3 pb-20 sm:gap-4 sm:px-4 sm:py-6 sm:pb-20 lg:pb-12"
       >
-        {/* Subtle desktop side page-turn buttons flanking the A4 sheet */}
+        {/* Subtle desktop side page-turn buttons flanking the centered page */}
         {canGoPrev && (
           <button
             type="button"
@@ -1382,6 +1465,8 @@ export default function App() {
           lastPracticeDurationMs={timer.lastPracticeDurationMs}
           pauseLimitMinutes={timer.pauseLimitMinutes}
           sessionCount={timer.sessions.length}
+          printLayout={printLayout}
+          onTogglePrintLayout={togglePrintLayout}
           onPauseLimitChange={timer.setPauseLimit}
           onStartReading={timer.startReading}
           onStopReading={timer.stopReading}
@@ -1396,7 +1481,7 @@ export default function App() {
             page={activePage}
             pageNumber={activeIndex + 1}
             previousPageNumber={previousPageNumber}
-            scale={pageScale}
+            printLayout={printLayout}
             turnDirection={turnDirection}
             pendingCaretOffset={pendingCaretOffset}
             onPendingCaretApplied={() => setPendingCaretOffset(null)}
@@ -1412,22 +1497,28 @@ export default function App() {
         )}
       </main>
 
+      {/* Dedicated print-only multi-sheet A4 layout (never rendered while passcode-locked) */}
+      <PrintNotebookPages pages={activePages} />
+
       {/* Mobile bottom thumb-friendly page turn bar (compact, 52px) */}
       <nav
         aria-label="Page navigation"
-        className="no-print fixed right-0 bottom-0 left-0 z-30 flex h-[52px] items-center justify-between border-t border-slate-300/80 bg-white/95 px-2.5 backdrop-blur-sm md:hidden"
+        className="no-print fixed right-0 bottom-0 left-0 z-30 flex h-[52px] w-full max-w-full items-center justify-between gap-1 border-t border-slate-300/80 bg-white/95 px-1.5 backdrop-blur-sm lg:hidden"
       >
         <button
           type="button"
           onClick={() => navigateToPageIndex(activeIndex - 1, 'prev')}
           disabled={!canGoPrev}
-          className="inline-flex min-h-[44px] items-center gap-0.5 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+          className="inline-flex min-h-[44px] shrink-0 items-center gap-0.5 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
         >
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           <span>Prev</span>
         </button>
 
-        <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5 text-[11px] text-slate-500">
+        <form
+          onSubmit={handleJumpSubmit}
+          className="flex min-w-0 items-center gap-1 text-[11px] text-slate-500"
+        >
           <label htmlFor="mobile-page-jump" className="sr-only">
             Jump to page number
           </label>
@@ -1438,20 +1529,20 @@ export default function App() {
             value={jumpInput}
             onChange={(e) => setJumpInput(e.target.value.replace(/[^\d]/g, ''))}
             onBlur={handleJumpSubmit}
-            className="h-8 w-9 rounded-md border border-slate-300 bg-slate-50 text-center text-xs font-medium text-slate-900 tabular-nums focus:border-[#2563EB] focus:bg-white focus:outline-none"
+            className="h-8 w-9 shrink-0 rounded-md border border-slate-300 bg-slate-50 text-center text-[16px] font-medium text-slate-900 tabular-nums focus:border-[#2563EB] focus:bg-white focus:outline-none sm:w-8 sm:text-xs"
           />
-          <span className="tabular-nums">/{activePages.length}</span>
-          <span aria-hidden="true">·</span>
-          <span className={`whitespace-nowrap ${statusMeta.className}`}>
-            {statusMeta.text}
+          <span className="shrink-0 tabular-nums">/{activePages.length}</span>
+          <span aria-hidden="true" className="shrink-0">
+            ·
           </span>
+          <span className={`truncate ${statusMeta.className}`}>{statusMeta.text}</span>
         </form>
 
         <button
           type="button"
           onClick={() => navigateToPageIndex(activeIndex + 1, 'next')}
           disabled={!canGoNext}
-          className="inline-flex min-h-[44px] items-center gap-0.5 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+          className="inline-flex min-h-[44px] shrink-0 items-center gap-0.5 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
         >
           <span>Next</span>
           <ChevronRight className="h-4 w-4" aria-hidden="true" />
