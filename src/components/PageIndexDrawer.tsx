@@ -2,6 +2,7 @@ import {Plus, RotateCcw, Trash2, X} from 'lucide-react';
 import {useState} from 'react';
 import type {NotebookPage} from '../types/notebook';
 import {formatShortDate} from '../utils/dateFormat';
+import {htmlToPlainText} from '../utils/htmlSanitizer';
 
 interface PageIndexDrawerProps {
   isOpen: boolean;
@@ -115,7 +116,7 @@ export function PageIndexDrawer({
               const pageNum = index + 1;
               const isActive = page.id === activePageId;
               const isConfirming = confirmTrashId === page.id;
-              const preview = page.body.trim().replace(/\s+/g, ' ').slice(0, 72);
+              const preview = htmlToPlainText(page.body).trim().replace(/\s+/g, ' ').slice(0, 72);
               const title = page.heading.trim() || 'Untitled page';
 
               return (
@@ -210,7 +211,7 @@ export function PageIndexDrawer({
           ) : (
             trashedPages.map((page) => {
               const title = page.heading.trim() || 'Untitled page';
-              const preview = page.body.trim().replace(/\s+/g, ' ').slice(0, 72);
+              const preview = htmlToPlainText(page.body).trim().replace(/\s+/g, ' ').slice(0, 72);
               const isConfirming = confirmForeverId === page.id;
 
               return (

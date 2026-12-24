@@ -6,12 +6,26 @@
 }
 
 @layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
   html,
   body,
   #root {
-    height: 100%;
+    width: 100%;
     max-width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
     overflow-x: hidden;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
   }
 
   body {
@@ -34,10 +48,20 @@
   }
 }
 
-/* Fluid Google Docs-style lined notebook paper (no fixed A4 width on screen) */
+/* Fluid Google Docs-style lined notebook paper (no fixed A4 width, no min-width, no transform scale) */
 .notebook-page-card {
+  display: block;
+  width: 100%;
+  max-width: 800px;
+  min-width: 0;
+  margin-left: auto;
+  margin-right: auto;
+  box-sizing: border-box;
+  transform: none;
   background-color: #ffffff;
   color: #162033;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   box-shadow:
     0 1px 2px rgba(15, 23, 42, 0.08),
     0 8px 24px rgba(15, 23, 42, 0.08);
@@ -110,6 +134,9 @@
 
 /* Ruled writing lines matched pixel-for-pixel to 16px font / 32px line-height */
 .notebook-ruled-area {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   background-image: repeating-linear-gradient(
     to bottom,
     transparent 0px,
@@ -121,7 +148,13 @@
   background-position: 0 0;
 }
 
-.notebook-writing-text {
+.notebook-writing-text,
+.notebook-richtext-editor {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   font-family: var(--font-paper);
   font-size: 16px;
   font-weight: 400;
@@ -129,13 +162,219 @@
   letter-spacing: 0px;
   word-spacing: 0px;
   color: #162033;
-  white-space: pre-wrap;
-  word-wrap: break-word;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   tab-size: 4;
 }
 
-/* Optional desktop Print layout sheet elevation */
+.notebook-richtext-editor {
+  min-height: 448px;
+  padding: 0;
+  margin: 0;
+  outline: none;
+}
+
+@media (min-width: 640px) {
+  .notebook-richtext-editor {
+    min-height: 576px;
+  }
+}
+
+.notebook-richtext-editor p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: rgba(148, 163, 184, 0.8);
+  pointer-events: none;
+  height: 0;
+}
+
+/* Shared rich-text formatting styles for both live editor and print output */
+.notebook-richtext-editor p,
+.rich-content-styles p {
+  margin: 0;
+}
+
+.notebook-richtext-editor h1,
+.rich-content-styles h1 {
+  font-size: 1.75em;
+  font-weight: 700;
+  line-height: 1.3;
+  margin: 0.45em 0 0.25em;
+}
+
+.notebook-richtext-editor h2,
+.rich-content-styles h2 {
+  font-size: 1.4em;
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 0.4em 0 0.2em;
+}
+
+.notebook-richtext-editor h3,
+.rich-content-styles h3 {
+  font-size: 1.18em;
+  font-weight: 600;
+  line-height: 1.4;
+  margin: 0.35em 0 0.15em;
+}
+
+.notebook-richtext-editor ul,
+.rich-content-styles ul {
+  list-style-type: disc;
+  padding-left: 1.45em;
+  margin: 0.25em 0;
+}
+
+.notebook-richtext-editor ol,
+.rich-content-styles ol {
+  list-style-type: decimal;
+  padding-left: 1.45em;
+  margin: 0.25em 0;
+}
+
+.notebook-richtext-editor li,
+.rich-content-styles li {
+  margin: 0.1em 0;
+}
+
+/* Checklists (TipTap TaskList / TaskItem) */
+.notebook-richtext-editor ul[data-type="taskList"],
+.rich-content-styles ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+  margin: 0.25em 0;
+}
+
+.notebook-richtext-editor ul[data-type="taskList"] li,
+.rich-content-styles ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55em;
+  margin: 0.15em 0;
+}
+
+.notebook-richtext-editor ul[data-type="taskList"] li > label,
+.rich-content-styles ul[data-type="taskList"] li > label {
+  flex: 0 0 auto;
+  margin-top: 0.35em;
+  user-select: none;
+}
+
+.notebook-richtext-editor ul[data-type="taskList"] li > label input[type="checkbox"],
+.rich-content-styles ul[data-type="taskList"] li > label input[type="checkbox"] {
+  width: 1em;
+  height: 1em;
+  accent-color: #2563eb;
+  cursor: pointer;
+}
+
+.notebook-richtext-editor ul[data-type="taskList"] li > div,
+.rich-content-styles ul[data-type="taskList"] li > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.notebook-richtext-editor ul[data-type="taskList"] li[data-checked="true"] > div,
+.rich-content-styles ul[data-type="taskList"] li[data-checked="true"] > div {
+  text-decoration: line-through;
+  opacity: 0.65;
+}
+
+.notebook-richtext-editor blockquote,
+.rich-content-styles blockquote {
+  border-left: 3px solid #94a3b8;
+  padding-left: 0.9em;
+  margin: 0.4em 0;
+  color: #475569;
+  font-style: italic;
+}
+
+.notebook-richtext-editor hr,
+.rich-content-styles hr {
+  border: 0;
+  border-top: 1px solid #cbd5e1;
+  margin: 0.9em 0;
+}
+
+.notebook-richtext-editor a,
+.rich-content-styles a {
+  color: #1d4ed8;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-word;
+}
+
+.notebook-richtext-editor mark,
+.rich-content-styles mark {
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.notebook-richtext-editor sub,
+.rich-content-styles sub {
+  font-size: 0.75em;
+  vertical-align: sub;
+}
+
+.notebook-richtext-editor sup,
+.rich-content-styles sup {
+  font-size: 0.75em;
+  vertical-align: super;
+}
+
+/* Simple responsive tables */
+.notebook-richtext-editor .tableWrapper,
+.rich-content-styles .tableWrapper {
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.5em 0;
+}
+
+.notebook-richtext-editor table,
+.rich-content-styles table {
+  border-collapse: collapse;
+  width: 100%;
+  table-layout: fixed;
+  margin: 0.5em 0;
+  font-size: 0.95em;
+  line-height: 1.45;
+  background: rgba(255, 255, 255, 0.85);
+}
+
+.notebook-richtext-editor th,
+.notebook-richtext-editor td,
+.rich-content-styles th,
+.rich-content-styles td {
+  border: 1px solid #cbd5e1;
+  padding: 6px 8px;
+  vertical-align: top;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.notebook-richtext-editor th,
+.rich-content-styles th {
+  background-color: #f1f5f9;
+  font-weight: 600;
+  text-align: left;
+}
+
+.notebook-richtext-editor .selectedCell::after {
+  background: rgba(37, 99, 235, 0.14);
+  content: "";
+  inset: 0;
+  pointer-events: none;
+  position: absolute;
+  z-index: 2;
+}
+
+.notebook-richtext-editor td,
+.notebook-richtext-editor th {
+  position: relative;
+}
+
+/* Optional desktop Print layout sheet elevation (still fluid width: 100%, max-width: 800px) */
 @media (min-width: 1024px) {
   .notebook-page-print-layout {
     box-shadow:
@@ -151,35 +390,19 @@
   display: none;
 }
 
-/* Crisp subtle page turn transition (compositor-only) */
-@keyframes pageTurnNext {
+/* Subtle fade-only page turn so nothing ever shifts horizontally off narrow screens */
+@keyframes pageTurnFade {
   from {
-    opacity: 0.4;
-    transform: translateX(14px);
+    opacity: 0.45;
   }
   to {
     opacity: 1;
-    transform: translateX(0);
   }
 }
 
-@keyframes pageTurnPrev {
-  from {
-    opacity: 0.4;
-    transform: translateX(-14px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-.animate-page-next {
-  animation: pageTurnNext 180ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
+.animate-page-next,
 .animate-page-prev {
-  animation: pageTurnPrev 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: pageTurnFade 160ms ease-out;
 }
 
 /* Native date/time picker subtle icon coloring */
@@ -219,6 +442,7 @@
   body,
   #root {
     height: auto !important;
+    width: auto !important;
     max-width: none !important;
     overflow: visible !important;
     background: #ffffff !important;
@@ -284,6 +508,7 @@
     font-weight: 600;
     line-height: 1.3;
     color: #162033;
+    overflow-wrap: anywhere;
     word-break: break-word;
   }
 
@@ -312,6 +537,7 @@
     color: #334155;
     padding: 2mm 0;
     border-bottom: 0.5pt solid #e2e8f0;
+    overflow-wrap: anywhere;
     word-break: break-word;
   }
 
@@ -321,6 +547,7 @@
     line-height: 1.4;
     color: #475569;
     padding-top: 2mm;
+    overflow-wrap: anywhere;
     word-break: break-word;
   }
 
@@ -345,9 +572,8 @@
     font-size: 11.5pt;
     line-height: 24pt;
     color: #162033;
-    white-space: pre-wrap;
-    word-wrap: break-word;
-    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     min-height: 180mm;
     background-image: repeating-linear-gradient(
       to bottom,

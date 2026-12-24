@@ -66,6 +66,7 @@ import {
   type SaveState,
 } from './types/notebook';
 import {getDayNameFromDateString} from './utils/dateFormat';
+import {sanitizeNotebookHtml} from './utils/htmlSanitizer';
 import {
   createBlankPage,
   isPageCompletelyBlank,
@@ -996,9 +997,10 @@ export default function App() {
       if (idx === -1) return;
 
       const prevPage = currentList[idx];
+      const sanitizedBody = sanitizeNotebookHtml(value);
       const nextPage: NotebookPage = {
         ...prevPage,
-        body: value,
+        body: sanitizedBody,
         version: (prevPage.version ?? 1) + 1,
         syncDirty: true,
         updatedAt: Date.now(),
@@ -1187,7 +1189,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-full w-full max-w-full flex-col overflow-x-hidden bg-[#e6eaef] text-slate-900">
+    <div className="box-border flex h-full w-full min-w-0 max-w-full flex-col bg-[#e6eaef] text-slate-900">
       <AppUpdateBanner
         visible={appUpdate.updateAvailable}
         updating={appUpdate.updating}
@@ -1428,7 +1430,7 @@ export default function App() {
       {/* Main fluid notebook desk canvas */}
       <main
         ref={deskRef}
-        className="screen-only relative flex w-full max-w-full flex-1 flex-col items-center gap-3 overflow-x-hidden overflow-y-auto px-2 py-3 pb-20 sm:gap-4 sm:px-4 sm:py-6 sm:pb-20 lg:pb-12"
+        className="screen-only relative box-border block w-full min-w-0 max-w-full flex-1 space-y-3 overflow-y-auto px-2 py-3 pb-32 sm:space-y-4 sm:px-4 sm:py-6 md:pb-20 lg:pb-12"
       >
         {/* Subtle desktop side page-turn buttons flanking the centered page */}
         {canGoPrev && (

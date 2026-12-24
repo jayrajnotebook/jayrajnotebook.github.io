@@ -1,4 +1,5 @@
 import type {NotebookPage} from '../types/notebook';
+import {ensureNotebookHtml, sanitizeNotebookHtml} from '../utils/htmlSanitizer';
 
 interface PrintNotebookPagesProps {
   pages: NotebookPage[];
@@ -6,8 +7,9 @@ interface PrintNotebookPagesProps {
 
 /**
  * Print-only representation of all active notebook pages.
- * Uses flow divs (not <textarea>) so long pages paginate cleanly across A4 sheets
- * without clipping, with each notebook page starting on a new sheet.
+ * Renders DOMPurify-sanitized rich HTML so bold, italic, fonts, colors, highlights,
+ * headings, lists, checklists, tables, links, blockquotes, and line spacing print faithfully
+ * across A4 sheets with each notebook page starting on a new sheet.
  */
 export function PrintNotebookPages({pages}: PrintNotebookPagesProps) {
   return (
@@ -18,14 +20,13 @@ export function PrintNotebookPages({pages}: PrintNotebookPagesProps) {
           ? pages.findIndex((p) => p.id === page.continuedFromPageId)
           : -1;
         const prevNumber = prevIdx >= 0 ? prevIdx + 1 : null;
+        const safeHtml = sanitizeNotebookHtml(ensureNotebookHtml(page.body));
 
         return (
           <section key={page.id} className="print-notebook-sheet">
             <div className="print-sheet-header">
               <div className="print-sheet-header-top">
-                <div className="print-sheet-heading">
-                  {page.heading || '\u00A0'}
-                </div>
+                <div className="print-sheet-heading">{page.heading || '\u00A0'}</div>
                 <div className="print-sheet-meta">
                   {page.date && (
                     <div className="print-sheet-meta-row">
@@ -61,9 +62,10 @@ export function PrintNotebookPages({pages}: PrintNotebookPagesProps) {
               <div className="print-sheet-header-rule" />
             </div>
 
-            <div className="print-sheet-body">
-              {page.body || '\u00A0'}
-            </div>
+            <div
+              className="print-sheet-body rich-content-styles"
+              dangerouslySetInnerHTML={{__html: safeHtml || '<p>&nbsp;</p>'}}
+            />
 
             <div className="print-sheet-footer">
               <span className="print-sheet-continued">

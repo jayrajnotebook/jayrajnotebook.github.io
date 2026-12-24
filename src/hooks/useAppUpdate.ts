@@ -19,6 +19,10 @@ export function useAppUpdate() {
       onRegisteredSW(_swUrl, registration) {
         if (!registration) return;
 
+        if (registration.waiting) {
+          setUpdateAvailable(true);
+        }
+
         const checkForUpdate = () => {
           if (typeof navigator !== 'undefined' && !navigator.onLine) return;
           void registration.update().catch(() => {});

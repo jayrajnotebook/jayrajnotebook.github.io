@@ -2,6 +2,7 @@ import {Search, X} from 'lucide-react';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import type {NotebookPage, PageSearchResult} from '../types/notebook';
 import {formatShortDate} from '../utils/dateFormat';
+import {htmlToPlainText} from '../utils/htmlSanitizer';
 
 interface SearchModalProps {
   isOpen: boolean;
@@ -53,7 +54,7 @@ export function SearchModal({isOpen, pages, onClose, onSelectPage}: SearchModalP
         {field: 'Heading', value: page.heading},
         {field: 'Subheading', value: page.subheading},
         {field: 'Note', value: page.note},
-        {field: 'Writing', value: page.body},
+        {field: 'Writing', value: htmlToPlainText(page.body)},
         {field: 'Date', value: `${page.date} ${formatShortDate(page.date)}`},
         {field: 'Day', value: page.day},
       ];

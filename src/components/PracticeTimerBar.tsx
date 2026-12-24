@@ -56,11 +56,11 @@ export function PracticeTimerBar({
   return (
     <section
       aria-label="Practice timer"
-      className="no-print mx-auto w-full max-w-[800px] min-w-0 shrink-0 rounded-xl border border-slate-300/80 bg-white px-2.5 py-2 shadow-sm sm:px-4 sm:py-2.5"
+      className="no-print mx-auto box-border w-full max-w-[800px] min-w-0 shrink-0 rounded-xl border border-slate-300/80 bg-white px-2.5 py-2 shadow-sm sm:px-4 sm:py-2.5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
         {/* Live status & last practice / break summary */}
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-sm [overflow-wrap:anywhere]">
           {isPractising ? (
             <>
               <span className="font-semibold text-emerald-700 whitespace-nowrap">
