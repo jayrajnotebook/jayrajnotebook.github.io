@@ -16,7 +16,7 @@ interface PrintNotebookPagesProps {
 export function PrintNotebookPages({items, allPages}: PrintNotebookPagesProps) {
   return (
     <div className="print-only-book" aria-hidden="true">
-      {items.map(({page, pageNumber}) => {
+      {items.map(({page}) => {
         const prevIdx = page.continuedFromPageId
           ? allPages.findIndex((p) => p.id === page.continuedFromPageId)
           : -1;
@@ -68,12 +68,13 @@ export function PrintNotebookPages({items, allPages}: PrintNotebookPagesProps) {
               dangerouslySetInnerHTML={{__html: safeHtml || '<p>&nbsp;</p>'}}
             />
 
-            <div className="print-sheet-footer">
-              <span className="print-sheet-continued">
-                {prevNumber !== null ? `Continued from page ${prevNumber}` : ''}
-              </span>
-              <span className="print-sheet-page-num">Notebook page {pageNumber}</span>
-            </div>
+            {prevNumber !== null && (
+              <div className="print-sheet-footer">
+                <span className="print-sheet-continued">
+                  Continued from page {prevNumber}
+                </span>
+              </div>
+            )}
           </section>
         );
       })}

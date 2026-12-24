@@ -424,20 +424,28 @@
   scrollbar-width: none;
 }
 
-/* Print stylesheet: proper A4 pages, multi-sheet overflow, bottom-right sheet numbers */
+/* Print stylesheet: exact A4 sheets with 10mm safe margins and full-height ruled lines */
 @page {
   size: A4 portrait;
-  margin: 14mm 14mm 18mm 18mm;
+  margin: 10mm;
 
   @bottom-right {
     content: counter(page);
     font-family: "Lora", Georgia, Cambria, "Times New Roman", serif;
-    font-size: 10pt;
+    font-size: 9.5pt;
     color: #475569;
+    vertical-align: middle;
   }
 }
 
 @media print {
+  *,
+  *::before,
+  *::after {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
   html,
   body,
   #root {
@@ -448,8 +456,6 @@
     background: #ffffff !important;
     margin: 0 !important;
     padding: 0 !important;
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
   }
 
   .no-print,
@@ -468,14 +474,20 @@
     color: #162033 !important;
   }
 
+  /* Printable A4 height: 297mm - 10mm top - 10mm bottom = 277mm */
   .print-notebook-sheet {
     position: relative;
-    display: block;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
     width: 100%;
+    min-height: 277mm;
     padding-left: 8mm;
-    border-left: 0.75pt solid rgba(214, 128, 140, 0.55);
+    border-left: 0.75pt solid rgba(214, 128, 140, 0.65);
     break-after: page;
     page-break-after: always;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
   }
 
   .print-notebook-sheet:last-child {
@@ -485,8 +497,9 @@
 
   .print-sheet-header {
     position: relative;
+    flex: 0 0 auto;
     padding-bottom: 4mm;
-    margin-bottom: 1mm;
+    margin-bottom: 0;
     break-inside: avoid;
     page-break-inside: avoid;
   }
@@ -567,14 +580,18 @@
     border-bottom: 0.6pt solid rgba(214, 128, 140, 0.7);
   }
 
+  /* Ruled writing area stretches via flex: 1 all the way to the bottom printable margin */
   .print-sheet-body {
+    flex: 1 0 auto;
+    box-sizing: border-box;
+    width: 100%;
+    padding-top: 1mm;
     font-family: "Lora", Georgia, Cambria, "Times New Roman", serif;
     font-size: 11.5pt;
     line-height: 24pt;
     color: #162033;
     overflow-wrap: anywhere;
     word-break: break-word;
-    min-height: 180mm;
     background-image: repeating-linear-gradient(
       to bottom,
       transparent 0,
@@ -583,29 +600,64 @@
       #c6d5e6 24pt
     );
     background-size: 100% 24pt;
-    background-position: 0 0;
+    background-position: 0 1mm;
+    background-repeat: repeat;
     -webkit-box-decoration-break: clone;
     box-decoration-break: clone;
   }
 
+  /* Keep table headers repeating and prevent rows from splitting mid-row across sheets */
+  .print-sheet-body .tableWrapper {
+    overflow: visible !important;
+  }
+
+  .print-sheet-body table {
+    width: 100%;
+    border-collapse: collapse;
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+
+  .print-sheet-body thead {
+    display: table-header-group;
+  }
+
+  .print-sheet-body tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .print-sheet-body th,
+  .print-sheet-body td {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .print-sheet-body h1,
+  .print-sheet-body h2,
+  .print-sheet-body h3 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
   .print-sheet-footer {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    padding-top: 5mm;
+    justify-content: flex-start;
+    padding-top: 2.5mm;
     font-family: "Lora", Georgia, Cambria, "Times New Roman", serif;
-    font-size: 9pt;
+    font-size: 8.5pt;
     color: #64748b;
     break-inside: avoid;
     page-break-inside: avoid;
   }
 
-  .print-sheet-continued {
-    font-style: italic;
+  .print-sheet-footer:empty {
+    display: none;
   }
 
-  .print-sheet-page-num {
-    margin-left: auto;
-    font-weight: 500;
+  .print-sheet-continued {
+    font-style: italic;
   }
 }
